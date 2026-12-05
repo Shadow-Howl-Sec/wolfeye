@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable
@@ -45,14 +46,15 @@ class InlineResult:
 
     @property
     def allowed(self) -> bool:
-        return self.decision in {InlineDecision.ALLOWED, InlineDecision.REVIEW}
+        return self.decision in {
+            InlineDecision.ALLOWED,
+            InlineDecision.REVIEW,
+            InlineDecision.DRY_RUN_BLOCKED,
+        }
 
     @property
     def automatically_blocked(self) -> bool:
-        return self.decision in {
-            InlineDecision.BLOCKED,
-            InlineDecision.DRY_RUN_BLOCKED,
-        }
+        return self.decision == InlineDecision.BLOCKED
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +82,7 @@ class InlinePolicy:
         model_scorer: Callable[[InlineRequest], dict[str, Any] | None] | None = None,
         blocking_enabled: bool = True,
         dry_run: bool = False,
+        protected_networks: tuple[str, ...] = (),
     ) -> None:
         self.lists = lists
         self.rate_engine = rate_engine
@@ -87,10 +90,23 @@ class InlinePolicy:
         self.model_scorer = model_scorer
         self.blocking_enabled = blocking_enabled
         self.dry_run = dry_run
+        self.protected_networks = tuple(
+            ipaddress.ip_network(network, strict=False)
+            for network in protected_networks
+        )
 
     def evaluate(self, request: InlineRequest) -> InlineResult:
         """Return the only decision an adapter may enforce for this request."""
-        allowlisted = self.lists.is_allowed(request.source_ip)
+        protected = False
+        try:
+            protected = any(
+                ipaddress.ip_address(request.source_ip) in network
+                for network in self.protected_networks
+            )
+        except ValueError:
+            pass
+
+        allowlisted = protected or self.lists.is_allowed(request.source_ip)
         for value, kind in ((request.host, "domain"), (request.url, "url_prefix")):
             if value and self.lists.is_allowed(value, kind=kind):
                 allowlisted = True
@@ -100,11 +116,17 @@ class InlinePolicy:
             allowlisted=allowlisted,
         )
 
-        blocked = self.lists.is_blocked(request.source_ip)
+        blocked = not protected and self.lists.is_blocked(request.source_ip)
         for value, kind in ((request.host, "domain"), (request.url, "url_prefix")):
             if value and self.lists.is_blocked(value, kind=kind):
                 blocked = True
         if blocked and self.blocking_enabled:
+            if self.dry_run:
+                return InlineResult(
+                    InlineDecision.DRY_RUN_BLOCKED,
+                    "source is on the blocklist (dry run)",
+                    rate,
+                )
             return InlineResult(
                 InlineDecision.BLOCKED,
                 "source is on the blocklist",

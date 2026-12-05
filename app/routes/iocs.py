@@ -21,7 +21,7 @@ from flask import Blueprint, jsonify, request, Response, session
 from app import db, limiter
 from app.models.ioc import IOC, IOCType, IOCStatus
 from app.models.enrichment import Enrichment
-from app.routes.auth import login_required, admin_required
+from app.routes.auth import analyst_required, login_required
 from app.services.playbooks import (
     mark_investigated,
     add_to_watchlist,
@@ -42,6 +42,7 @@ PAGE_SIZE_MAX = 100
 # ---------------------------------------------------------------------------
 
 @iocs_bp.route("", methods=["GET"])
+@login_required
 def list_iocs():
     """
     List IOCs with pagination, filtering, and search.
@@ -114,6 +115,7 @@ def list_iocs():
 # ---------------------------------------------------------------------------
 
 @iocs_bp.route("/export", methods=["GET"])
+@login_required
 def export():
     """
     Export IOCs as CSV or JSON.
@@ -142,6 +144,7 @@ def export():
 # ---------------------------------------------------------------------------
 
 @iocs_bp.route("/<int:ioc_id>", methods=["GET"])
+@login_required
 def get_ioc(ioc_id: int):
     """Return a single IOC with enrichment data and its risk/anomaly scores."""
     ioc = IOC.query.get_or_404(ioc_id)
@@ -153,6 +156,7 @@ def get_ioc(ioc_id: int):
 # ---------------------------------------------------------------------------
 
 @iocs_bp.route("/<int:ioc_id>/audit", methods=["GET"])
+@login_required
 def get_audit(ioc_id: int):
     """Return the audit trail for a single IOC."""
     ioc = IOC.query.get_or_404(ioc_id)
@@ -165,7 +169,7 @@ def get_audit(ioc_id: int):
 # ---------------------------------------------------------------------------
 
 @iocs_bp.route("/<int:ioc_id>/investigate", methods=["POST"])
-@admin_required
+@analyst_required
 @limiter.limit("30 per minute")
 def investigate(ioc_id: int):
     """Mark an IOC as investigated. Requires admin role."""
@@ -182,7 +186,7 @@ def investigate(ioc_id: int):
 # ---------------------------------------------------------------------------
 
 @iocs_bp.route("/<int:ioc_id>/watchlist", methods=["POST"])
-@admin_required
+@analyst_required
 @limiter.limit("30 per minute")
 def watchlist_add(ioc_id: int):
     """Add an IOC to the watchlist. Requires admin role."""
@@ -195,7 +199,7 @@ def watchlist_add(ioc_id: int):
 
 
 @iocs_bp.route("/<int:ioc_id>/watchlist", methods=["DELETE"])
-@admin_required
+@analyst_required
 @limiter.limit("30 per minute")
 def watchlist_remove(ioc_id: int):
     """Remove an IOC from the watchlist. Requires admin role."""

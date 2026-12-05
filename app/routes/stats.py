@@ -24,6 +24,7 @@ from app import db
 from app.models.ioc import IOC
 from app.models.alert import Alert, AlertSeverity
 from app.models.enrichment import Enrichment
+from app.routes.auth import login_required
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ def _days_ago(n: int) -> datetime:
 # ---------------------------------------------------------------------------
 
 @stats_bp.route("/summary", methods=["GET"])
+@login_required
 def summary():
     """
     High-level dashboard numbers.
@@ -85,6 +87,7 @@ def summary():
 # ---------------------------------------------------------------------------
 
 @stats_bp.route("/trends", methods=["GET"])
+@login_required
 def trends():
     """
     Daily IOC ingestion count for the last N days.
@@ -117,6 +120,7 @@ def trends():
 # ---------------------------------------------------------------------------
 
 @stats_bp.route("/top-countries", methods=["GET"])
+@login_required
 def top_countries():
     """
     Top N countries by IOC count (via Enrichment.country).
@@ -160,6 +164,7 @@ def top_countries():
 # ---------------------------------------------------------------------------
 
 @stats_bp.route("/severity-mix", methods=["GET"])
+@login_required
 def severity_mix():
     """
     Alert count grouped by severity (all-time or last N days).
@@ -188,6 +193,7 @@ def severity_mix():
 # ---------------------------------------------------------------------------
 
 @stats_bp.route("/ioc-type-mix", methods=["GET"])
+@login_required
 def ioc_type_mix():
     """IOC count grouped by indicator type (ip, domain, url, hash)."""
     rows = (
@@ -207,6 +213,7 @@ def ioc_type_mix():
 # ---------------------------------------------------------------------------
 
 @stats_bp.route("/top-sources", methods=["GET"])
+@login_required
 def top_sources():
     """IOC count grouped by feed source."""
     rows = (

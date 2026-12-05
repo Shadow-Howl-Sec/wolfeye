@@ -23,6 +23,12 @@ class Node(db.Model):
     active: bool = db.Column(db.Boolean, nullable=False, default=True)
 
     audit_logs: list["AuditLog"] = db.relationship("AuditLog", back_populates="node")
+    policy_status = db.relationship(
+        "NodePolicyStatus",
+        backref="node",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
 
     def to_dict(self) -> dict:
         return {

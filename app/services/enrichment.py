@@ -28,11 +28,16 @@ from app import db
 from app.models.ioc import IOC, IOCType
 from app.models.enrichment import Enrichment
 from app.models.audit_log import AuditLog, AuditAction
+from app.models.runtime import IntegrationSync
 
 logger = logging.getLogger(__name__)
 
 CACHE_HOURS = 24       # skip re-enrichment within this window
 REQUEST_TIMEOUT = 10   # seconds per API call
+
+
+class ProviderEnrichmentError(RuntimeError):
+    """A reputation provider failed; the worker should retain and retry work."""
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +68,8 @@ def _enrich_virustotal(value: str, ioc_type: str, api_key: str) -> dict[str, Any
         resp = requests.get(endpoint, headers=headers, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
+        if not isinstance(data, dict):
+            raise ProviderEnrichmentError("VirusTotal returned an invalid response")
 
         stats = (
             data.get("data", {})
@@ -82,14 +89,14 @@ def _enrich_virustotal(value: str, ioc_type: str, api_key: str) -> dict[str, Any
             "raw_vt_json": json.dumps(data),
         }
     except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code == 429:
-            logger.warning("VirusTotal rate limit hit for %r", value)
-        else:
-            logger.warning("VirusTotal error for %r: %s", value, exc)
-        return None
-    except requests.RequestException as exc:
-        logger.warning("VirusTotal request failed for %r: %s", value, exc)
-        return None
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        if status == 404:
+            return None
+        logger.warning("VirusTotal request failed with HTTP %s", status)
+        raise ProviderEnrichmentError("VirusTotal request failed") from exc
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("VirusTotal request failed (%s)", type(exc).__name__)
+        raise ProviderEnrichmentError("VirusTotal request failed") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +117,8 @@ def _enrich_abuseipdb(value: str, ioc_type: str, api_key: str) -> dict[str, Any]
         )
         resp.raise_for_status()
         data = resp.json()
+        if not isinstance(data, dict):
+            raise ProviderEnrichmentError("AbuseIPDB returned an invalid response")
         attrs = data.get("data", {})
 
         return {
@@ -119,14 +128,14 @@ def _enrich_abuseipdb(value: str, ioc_type: str, api_key: str) -> dict[str, Any]
             "raw_abuseipdb_json": json.dumps(data),
         }
     except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code == 429:
-            logger.warning("AbuseIPDB rate limit hit for %r", value)
-        else:
-            logger.warning("AbuseIPDB error for %r: %s", value, exc)
-        return None
-    except requests.RequestException as exc:
-        logger.warning("AbuseIPDB request failed for %r: %s", value, exc)
-        return None
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        if status == 404:
+            return None
+        logger.warning("AbuseIPDB request failed with HTTP %s", status)
+        raise ProviderEnrichmentError("AbuseIPDB request failed") from exc
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("AbuseIPDB request failed (%s)", type(exc).__name__)
+        raise ProviderEnrichmentError("AbuseIPDB request failed") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +155,8 @@ def _enrich_shodan(value: str, ioc_type: str, api_key: str) -> dict[str, Any] | 
         )
         resp.raise_for_status()
         data = resp.json()
+        if not isinstance(data, dict):
+            raise ProviderEnrichmentError("Shodan returned an invalid response")
 
         ports = data.get("ports", [])
         org = data.get("org") or data.get("isp")
@@ -158,23 +169,25 @@ def _enrich_shodan(value: str, ioc_type: str, api_key: str) -> dict[str, Any] | 
             "raw_shodan_json": json.dumps(data),
         }
     except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code in (404, 429):
-            level = logging.WARNING
-            msg = "Shodan: no data (404) or rate limit for %r"
-            logger.log(level, msg, value)
-        else:
-            logger.warning("Shodan error for %r: %s", value, exc)
-        return None
-    except requests.RequestException as exc:
-        logger.warning("Shodan request failed for %r: %s", value, exc)
-        return None
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        if status == 404:
+            return None
+        logger.warning("Shodan request failed with HTTP %s", status)
+        raise ProviderEnrichmentError("Shodan request failed") from exc
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("Shodan request failed (%s)", type(exc).__name__)
+        raise ProviderEnrichmentError("Shodan request failed") from exc
 
 
 # ---------------------------------------------------------------------------
 # Main enrichment entry point
 # ---------------------------------------------------------------------------
 
-def enrich_ioc(ioc: IOC, config: dict[str, str]) -> bool:
+def enrich_ioc(
+    ioc: IOC,
+    config: dict[str, str],
+    provider_counts: dict[str, dict[str, int]] | None = None,
+) -> bool:
     """
     Enrich a single IOC using all configured APIs.
 
@@ -190,45 +203,72 @@ def enrich_ioc(ioc: IOC, config: dict[str, str]) -> bool:
         age = datetime.now(timezone.utc) - ioc.enrichment.last_updated.replace(tzinfo=timezone.utc)
         if age < timedelta(hours=CACHE_HOURS):
             logger.debug("Skipping enrichment for IOC %d (cached)", ioc.id)
+            if provider_counts is not None:
+                for counts in provider_counts.values():
+                    counts["skipped"] += 1
             return False
 
     vt_key = config.get("VIRUSTOTAL_API_KEY", "")
     abuse_key = config.get("ABUSEIPDB_API_KEY", "")
     shodan_key = config.get("SHODAN_API_KEY", "")
 
-    vt_data = _enrich_virustotal(ioc.value, ioc.type, vt_key)
-    abuse_data = _enrich_abuseipdb(ioc.value, ioc.type, abuse_key)
-    shodan_data = _enrich_shodan(ioc.value, ioc.type, shodan_key)
+    provider_calls = (
+        ("virustotal", lambda: _enrich_virustotal(ioc.value, ioc.type, vt_key)),
+        ("abuseipdb", lambda: _enrich_abuseipdb(ioc.value, ioc.type, abuse_key)),
+        ("shodan", lambda: _enrich_shodan(ioc.value, ioc.type, shodan_key)),
+    )
+    provider_data: dict[str, dict[str, Any] | None] = {}
+    for provider, call in provider_calls:
+        try:
+            data = call()
+        except ProviderEnrichmentError:
+            if provider_counts is not None:
+                provider_counts[provider]["failed"] += 1
+            logger.warning("%s enrichment failed for IOC %d", provider, ioc.id)
+            continue
+        provider_data[provider] = data
+        if provider_counts is not None:
+            provider_counts[provider]["succeeded" if data else "skipped"] += 1
+
+    vt_data = provider_data.get("virustotal")
+    abuse_data = provider_data.get("abuseipdb")
+    shodan_data = provider_data.get("shodan")
 
     if not any([vt_data, abuse_data, shodan_data]):
         logger.debug("No enrichment data for IOC %d %r", ioc.id, ioc.value)
         return False
 
     # Merge results
-    enrichment = ioc.enrichment or Enrichment(ioc_id=ioc.id)
+    enrichment = ioc.enrichment
+    if enrichment is None:
+        enrichment = Enrichment()
+        enrichment.ioc_id = ioc.id
 
     for source_data in (vt_data, abuse_data, shodan_data):
         if source_data:
             for key, val in source_data.items():
-                if hasattr(enrichment, key):
+                if hasattr(enrichment, key) and val is not None:
                     setattr(enrichment, key, val)
 
     # Best-effort country resolution
-    enrichment.country = (
+    country = (
         (abuse_data or {}).get("abuseipdb_country")
         or (shodan_data or {}).get("shodan_country")
     )
+    if country:
+        enrichment.country = country
     enrichment.last_updated = datetime.now(timezone.utc)
 
     db.session.add(enrichment)
 
-    log = AuditLog(
-        ioc_id=ioc.id,
-        action=AuditAction.ENRICHED,
-        performed_by="system",
-        detail=f"VT={'ok' if vt_data else 'skip'} "
-               f"Abuse={'ok' if abuse_data else 'skip'} "
-               f"Shodan={'ok' if shodan_data else 'skip'}",
+    log = AuditLog()
+    log.ioc_id = ioc.id
+    log.action = AuditAction.ENRICHED
+    log.performed_by = "system"
+    log.detail = (
+        f"VT={'ok' if vt_data else 'skip'} "
+        f"Abuse={'ok' if abuse_data else 'skip'} "
+        f"Shodan={'ok' if shodan_data else 'skip'}"
     )
     db.session.add(log)
     db.session.commit()
@@ -264,15 +304,62 @@ def run_enrichment(app, batch_size: int = 50) -> dict[str, int]:
             .all()
         )
 
+        provider_counts = {
+            provider: {"succeeded": 0, "failed": 0, "skipped": 0}
+            for provider in ("virustotal", "abuseipdb", "shodan")
+        }
+        sync_records: dict[str, IntegrationSync] = {}
+        for provider in provider_counts:
+            sync = IntegrationSync()
+            sync.provider = provider
+            sync.sync_type = "enrichment"
+            sync.status = "running"
+            sync_records[provider] = sync
+        db.session.add_all(sync_records.values())
+        db.session.commit()
+
         enriched = 0
         skipped = 0
         for ioc in iocs:
-            result = enrich_ioc(ioc, config)
+            try:
+                result = enrich_ioc(ioc, config, provider_counts)
+            except Exception:
+                db.session.rollback()
+                for sync in sync_records.values():
+                    sync.status = "failed"
+                    sync.completed_at = datetime.now(timezone.utc)
+                    sync.error_summary = "Enrichment worker failed before completing the batch"
+                db.session.commit()
+                raise
             if result:
                 enriched += 1
             else:
                 skipped += 1
 
+        now = datetime.now(timezone.utc)
+        total_failures = 0
+        total_successes = 0
+        for provider, sync in sync_records.items():
+            counts = provider_counts[provider]
+            failures = counts["failed"]
+            successes = counts["succeeded"]
+            total_failures += failures
+            total_successes += successes
+            sync.status = (
+                "failed" if failures and not successes
+                else "partial" if failures
+                else "succeeded" if successes
+                else "skipped"
+            )
+            sync.completed_at = now
+            sync.records_processed = sum(counts.values())
+            sync.records_updated = successes
+            if failures:
+                sync.error_summary = f"{failures} provider requests failed"
+        db.session.commit()
+
         summary = {"iocs_processed": len(iocs), "enriched": enriched, "skipped": skipped}
         logger.info("Enrichment run: %s", summary)
+        if total_failures and not total_successes:
+            raise ProviderEnrichmentError("all configured enrichment requests failed")
         return summary

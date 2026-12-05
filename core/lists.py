@@ -26,14 +26,26 @@ class EnforcementLists:
         self._block: tuple[ListEntry, ...] = ()
         self._lock = RLock()
         self.version = 0
+        self.blocking_enabled = True
+        self.checksum: str | None = None
 
-    def replace(self, *, allowlist: list[ListEntry], blocklist: list[ListEntry], version: int) -> None:
-        if version < self.version:
-            return
+    def replace(
+        self,
+        *,
+        allowlist: list[ListEntry],
+        blocklist: list[ListEntry],
+        version: int,
+        blocking_enabled: bool = True,
+        checksum: str | None = None,
+    ) -> None:
         with self._lock:
+            if version < self.version:
+                return
             self._allow = tuple(allowlist)
             self._block = tuple(blocklist)
             self.version = version
+            self.blocking_enabled = blocking_enabled
+            self.checksum = checksum
 
     def is_allowed(self, value: str, *, kind: str = "ip") -> bool:
         return self._matches(value, self._allow, kind=kind)

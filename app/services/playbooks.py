@@ -23,6 +23,7 @@ from app import db
 from app.models.ioc import IOC, IOCStatus
 from app.models.alert import Alert, AlertStatus
 from app.models.audit_log import AuditLog, AuditAction
+from app.services.audit_events import add_audit_event
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,13 @@ def mark_investigated(ioc_id: int, performed_by: str = "analyst") -> IOC:
         performed_by=performed_by,
         detail=f"{prev_status} → {IOCStatus.INVESTIGATED}",
     )
+    add_audit_event(
+        "ioc.investigated",
+        "ioc",
+        ioc_id,
+        before={"status": prev_status},
+        after={"status": ioc.status},
+    )
     db.session.commit()
     logger.info("IOC %d marked as investigated by %r", ioc_id, performed_by)
     return ioc
@@ -89,6 +97,7 @@ def add_to_watchlist(ioc_id: int, performed_by: str = "analyst") -> IOC:
         Updated IOC object.
     """
     ioc = _get_ioc_or_raise(ioc_id)
+    previous = {"status": ioc.status, "watchlisted": ioc.watchlisted}
     ioc.watchlisted = True
     ioc.status = IOCStatus.WATCHLISTED
     _write_audit(
@@ -96,6 +105,13 @@ def add_to_watchlist(ioc_id: int, performed_by: str = "analyst") -> IOC:
         action=AuditAction.WATCHLISTED,
         performed_by=performed_by,
         detail="added to watchlist",
+    )
+    add_audit_event(
+        "ioc.watchlisted",
+        "ioc",
+        ioc_id,
+        before=previous,
+        after={"status": ioc.status, "watchlisted": True},
     )
     db.session.commit()
     logger.info("IOC %d added to watchlist by %r", ioc_id, performed_by)
@@ -114,6 +130,7 @@ def remove_from_watchlist(ioc_id: int, performed_by: str = "analyst") -> IOC:
         Updated IOC object.
     """
     ioc = _get_ioc_or_raise(ioc_id)
+    previous = {"status": ioc.status, "watchlisted": ioc.watchlisted}
     ioc.watchlisted = False
     if ioc.status == IOCStatus.WATCHLISTED:
         ioc.status = IOCStatus.NEW
@@ -122,6 +139,13 @@ def remove_from_watchlist(ioc_id: int, performed_by: str = "analyst") -> IOC:
         action=AuditAction.UNWATCHLISTED,
         performed_by=performed_by,
         detail="removed from watchlist",
+    )
+    add_audit_event(
+        "ioc.unwatchlisted",
+        "ioc",
+        ioc_id,
+        before=previous,
+        after={"status": ioc.status, "watchlisted": False},
     )
     db.session.commit()
     return ioc
@@ -145,6 +169,12 @@ def export_iocs(
     if ioc_ids:
         query = query.filter(IOC.id.in_(ioc_ids))
     iocs = query.all()
+    add_audit_event(
+        "ioc.exported",
+        "ioc_export",
+        after={"format": fmt, "record_count": len(iocs)},
+    )
+    db.session.commit()
 
     rows = [ioc.to_dict(include_enrichment=True) for ioc in iocs]
 
@@ -188,6 +218,7 @@ def resolve_alert(
     if alert is None:
         raise ValueError(f"Alert with id={alert_id} not found")
 
+    previous_status = alert.status
     alert.status = AlertStatus.RESOLVED
     if notes:
         alert.notes = notes
@@ -197,6 +228,13 @@ def resolve_alert(
         action=AuditAction.ALERT_RESOLVED,
         performed_by=performed_by,
         detail=f"Alert {alert_id} resolved. Notes: {notes or '—'}",
+    )
+    add_audit_event(
+        "alert.resolved",
+        "alert",
+        alert_id,
+        before={"status": previous_status},
+        after={"status": alert.status, "notes_added": bool(notes)},
     )
     db.session.commit()
     logger.info("Alert %d resolved by %r", alert_id, performed_by)

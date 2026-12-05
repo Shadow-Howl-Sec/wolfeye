@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+import hmac
+import json
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -23,6 +26,8 @@ def build_policy(config: Any, *, lists: EnforcementLists | None = None) -> Inlin
     ``/api/enforcement/lists`` when running a separate data-plane process.
     """
     enforcement_lists = lists or EnforcementLists()
+    if config.get("CONTROL_PLANE_URL"):
+        enforcement_lists.blocking_enabled = False
     rate_engine = RateEngine(
         requests_limit=config.get("RATE_LIMIT_REQUESTS", 100),
         connections_limit=config.get("RATE_LIMIT_CONNECTIONS", 50),
@@ -34,13 +39,19 @@ def build_policy(config: Any, *, lists: EnforcementLists | None = None) -> Inlin
     if config.get("FLOW_MODEL_MODE", "shadow") in {"shadow", "advisory"}:
         from app.services.flow_model import LiveFlowModel
 
-        model_scorer = LiveFlowModel(config.get("FLOW_MODEL_MODE", "shadow"))
+        model_scorer = LiveFlowModel(
+            config.get("FLOW_MODEL_MODE", "shadow"),
+            feature_parity_validated=config.get("FLOW_FEATURES_PARITY_VALIDATED", False),
+        )
     return InlinePolicy(
         lists=enforcement_lists,
         rate_engine=rate_engine,
         model_scorer=model_scorer,
-        blocking_enabled=config.get("BLOCKING_ENABLED", True),
+        blocking_enabled=(
+            config.get("BLOCKING_ENABLED", True) and enforcement_lists.blocking_enabled
+        ),
         dry_run=config.get("DRY_RUN", False),
+        protected_networks=tuple(config.get("PROTECTED_NETWORKS", ())),
     )
 
 
@@ -84,7 +95,7 @@ class FlaskInlineMiddleware:
             },
         )
         result = self.policy.evaluate(observation)
-        if result.decision.value in {"blocked", "dry_run_blocked"}:
+        if result.decision.value == "blocked":
             status = "429 Too Many Requests" if result.rate.exceeded else "403 Forbidden"
             response = Response(
                 "Request blocked by WolfEye\n",
@@ -105,8 +116,11 @@ def refresh_lists(target: EnforcementLists, payload: dict[str, Any]) -> None:
     def entries(values: Any) -> list[ListEntry]:
         if not isinstance(values, list):
             raise ValueError("enforcement list must be an array")
-        return [
-            ListEntry(
+        parsed = []
+        for item in values:
+            if not isinstance(item, dict) or not item.get("kind") or not item.get("value"):
+                raise ValueError("enforcement list contains an invalid entry")
+            parsed.append(ListEntry(
                 kind=str(item["kind"]),
                 value=str(item["value"]),
                 expires_at=(
@@ -114,14 +128,42 @@ def refresh_lists(target: EnforcementLists, payload: dict[str, Any]) -> None:
                     if item.get("expires_at")
                     else None
                 ),
-            )
-            for item in values
-            if isinstance(item, dict) and item.get("kind") and item.get("value")
-        ]
+            ))
+        return parsed
 
-    version = int(payload.get("version", 0))
+    raw_version = payload.get("version")
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+        raise ValueError("enforcement policy version must be an integer")
+    version = raw_version
+    if version < 1:
+        raise ValueError("enforcement policy version must be positive")
+    if version < target.version:
+        raise ValueError("stale enforcement policy snapshot")
+    blocking_enabled = payload.get("blocking_enabled", True)
+    if not isinstance(blocking_enabled, bool):
+        raise ValueError("blocking_enabled must be a boolean")
+    if not isinstance(payload.get("allowlist"), list) or not isinstance(payload.get("blocklist"), list):
+        raise ValueError("enforcement snapshot must include allowlist and blocklist arrays")
+    checksum = payload.get("checksum")
+    if checksum is not None:
+        content = {
+            "version": version,
+            "blocking_enabled": blocking_enabled,
+            "allowlist": payload.get("allowlist"),
+            "blocklist": payload.get("blocklist"),
+        }
+        serialized = json.dumps(content, sort_keys=True, separators=(",", ":"))
+        actual = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        if not isinstance(checksum, str) or not hmac.compare_digest(checksum, actual):
+            raise ValueError("enforcement policy checksum mismatch")
+    if version == target.version and target.checksum and checksum != target.checksum:
+        raise ValueError("same-version enforcement policy checksum mismatch")
     target.replace(
         allowlist=entries(payload.get("allowlist", [])),
         blocklist=entries(payload.get("blocklist", [])),
         version=version,
+        blocking_enabled=blocking_enabled,
+        checksum=checksum,
     )
+    if target.version != version:
+        raise ValueError("stale enforcement policy snapshot")

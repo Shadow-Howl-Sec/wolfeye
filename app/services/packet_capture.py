@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import statistics
+import hashlib
 from collections import defaultdict
 from dataclasses import dataclass, field
+from queue import Empty, Full, Queue
+from threading import Event
 from time import monotonic
 from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
 
 FEATURE_NAMES = (
     "Destination Port", "Flow Duration", "Total Fwd Packets",
@@ -52,29 +58,42 @@ class FlowFeatureAccumulator:
     _packets: list[dict[str, float | str]] = field(default_factory=list)
 
     def add_packet(self, packet: dict[str, Any]) -> None:
+        required = {"timestamp", "length", "direction", "dst_port", "header_length", "window", "tcp_flags"}
+        missing = required - packet.keys()
+        if missing:
+            raise ValueError(f"packet metadata missing required fields: {', '.join(sorted(missing))}")
         try:
             timestamp = float(packet["timestamp"])
             length = float(packet["length"])
+            header_length = float(packet["header_length"])
+            window = float(packet["window"])
+            destination_port = int(packet["dst_port"])
         except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("packet requires numeric timestamp and length") from exc
-        if length < 0:
-            raise ValueError("packet length cannot be negative")
-        direction = str(packet.get("direction", "fwd")).lower()
+            raise ValueError("packet metadata has invalid numeric fields") from exc
+        if not all(math.isfinite(value) for value in (timestamp, length, header_length, window)):
+            raise ValueError("packet metadata values must be finite")
+        if length < 0 or header_length < 0 or window < 0:
+            raise ValueError("packet lengths and window cannot be negative")
+        if not 0 <= destination_port <= 65535:
+            raise ValueError("destination port must be between 0 and 65535")
+        direction = str(packet["direction"]).lower()
         if direction not in {"fwd", "bwd"}:
             raise ValueError("packet direction must be fwd or bwd")
-        self.destination_port = int(packet.get("dst_port", self.destination_port) or 0)
+        if not isinstance(packet["tcp_flags"], str):
+            raise ValueError("tcp_flags must be a string")
+        self.destination_port = destination_port
         self._packets.append({
             "timestamp": timestamp,
             "length": length,
             "direction": direction,
-            "header": float(packet.get("header_length", 0) or 0),
-            "window": float(packet.get("window", 0) or 0),
-            "flags": str(packet.get("tcp_flags", "")).upper(),
+            "header": header_length,
+            "window": window,
+            "flags": packet["tcp_flags"].upper(),
         })
 
     def features(self) -> dict[str, float]:
         if not self._packets:
-            return {name: 0.0 for name in FEATURE_NAMES}
+            raise ValueError("at least one packet is required to build flow features")
         packets = sorted(self._packets, key=lambda item: float(item["timestamp"]))
         fwd = [p for p in packets if p["direction"] == "fwd"]
         bwd = [p for p in packets if p["direction"] == "bwd"]
@@ -139,20 +158,99 @@ class FlowFeatureAccumulator:
             "Active Min": duration * 1_000_000, "Idle Mean": 0.0, "Idle Max": 0.0,
             "Idle Min": 0.0,
         }
-        return {name: float(result.get(name, 0.0)) for name in FEATURE_NAMES}
+        features = {name: float(result[name]) for name in FEATURE_NAMES}
+        if not all(math.isfinite(value) for value in features.values()):
+            raise ValueError("flow feature extraction produced non-finite values")
+        return features
+
+    def feature_payload(self) -> dict[str, Any]:
+        """Return ordered, schema-tagged values for the backend validation boundary."""
+        feature_values = self.features()
+        schema_digest = hashlib.sha256("\n".join(FEATURE_NAMES).encode("utf-8")).hexdigest()
+        return {
+            "schema_version": f"cicids2017-{schema_digest[:16]}",
+            "feature_names": list(FEATURE_NAMES),
+            "values": feature_values,
+        }
 
 
-def capture_packets(interface: str = "", packet_filter: str = "") -> Iterable[dict[str, Any]]:
-    """Yield metadata from Scapy when packet capture is explicitly enabled."""
+def capture_packets(
+    interface: str = "",
+    packet_filter: str = "",
+    *,
+    stop_event: Event | None = None,
+    queue_size: int = 1000,
+) -> Iterable[dict[str, Any]]:
+    """Stream bounded metadata from Scapy without retaining packet payloads."""
+    if queue_size < 1:
+        raise ValueError("queue_size must be positive")
     try:
-        from scapy.all import sniff
+        from scapy.all import AsyncSniffer
+        from scapy.layers.inet import IP, TCP, UDP
+        from scapy.layers.inet6 import IPv6
     except ImportError as exc:
         raise RuntimeError("packet capture requires the optional scapy dependency") from exc
 
+    packets: Queue[dict[str, Any]] = Queue(maxsize=queue_size)
+    stop = stop_event or Event()
+    dropped = 0
+    last_drop_log = monotonic()
+
     def convert(packet: Any) -> dict[str, Any]:
+        nonlocal dropped, last_drop_log
+        network = packet.getlayer(IP) or packet.getlayer(IPv6)
+        tcp = packet.getlayer(TCP)
+        udp = packet.getlayer(UDP)
+        transport = tcp or udp
         timestamp = float(getattr(packet, "time", monotonic()))
         length = float(len(packet))
-        return {"timestamp": timestamp, "length": length, "direction": "fwd"}
+        network_header_length = (
+            float(getattr(network, "ihl", 5) * 4)
+            if network is not None and packet.getlayer(IP)
+            else 40.0 if network is not None else 0.0
+        )
+        transport_header_length = (
+            float(getattr(tcp, "dataofs", 5) * 4)
+            if tcp is not None
+            else 8.0 if udp is not None else 0.0
+        )
+        metadata = {
+            "timestamp": timestamp,
+            "length": length,
+            "direction": "fwd",
+            "dst_port": int(transport.dport) if transport is not None else 0,
+            "header_length": network_header_length + transport_header_length,
+            "window": float(tcp.window) if tcp is not None else 0.0,
+            "tcp_flags": str(tcp.flags) if tcp is not None else "",
+            "src_ip": str(network.src) if network is not None else None,
+            "dst_ip": str(network.dst) if network is not None else None,
+            "protocol": "tcp" if tcp is not None else "udp" if udp is not None else "other",
+        }
+        try:
+            packets.put_nowait(metadata)
+        except Full:
+            dropped += 1
+            now = monotonic()
+            if now - last_drop_log >= 30:
+                logger.warning("Capture queue dropped %d packets due to backpressure", dropped)
+                dropped = 0
+                last_drop_log = now
+        return metadata
 
-    packets = sniff(iface=interface or None, filter=packet_filter or None, store=False)
-    return (convert(packet) for packet in packets)
+    sniffer = AsyncSniffer(
+        iface=interface or None,
+        filter=packet_filter or None,
+        store=False,
+        prn=convert,
+    )
+    sniffer.start()
+    try:
+        while not stop.is_set():
+            try:
+                yield packets.get(timeout=0.25)
+            except Empty:
+                if not sniffer.running:
+                    break
+    finally:
+        if sniffer.running:
+            sniffer.stop()

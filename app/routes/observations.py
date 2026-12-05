@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
 from functools import wraps
 
+from flask_wtf.csrf import validate_csrf
 from flask import Blueprint, current_app, jsonify, request, session
+from wtforms.validators import ValidationError
 
-from app import limiter
+from app import csrf, limiter
 from app.services.ingestion import ingest_iocs
 from app.services.telemetry import extract_observation_iocs
 
@@ -19,15 +22,22 @@ def agent_or_admin_required(view):
     def wrapped(*args, **kwargs):
         expected = current_app.config.get("LOCAL_INGEST_TOKEN", "")
         supplied = request.headers.get("X-WolfEye-Agent-Token", "")
-        if expected and supplied and supplied == expected:
+        if expected and supplied and hmac.compare_digest(supplied, expected):
             return view(*args, **kwargs)
         if session.get("user_role") == "admin":
+            try:
+                validate_csrf(
+                    request.headers.get("X-CSRFToken") or request.form.get("csrf_token")
+                )
+            except ValidationError:
+                return jsonify({"error": "Valid CSRF token required"}), 400
             return view(*args, **kwargs)
         return jsonify({"error": "Admin session or agent token required"}), 401
     return wrapped
 
 
 @observations_bp.route("", methods=["POST"])
+@csrf.exempt
 @agent_or_admin_required
 @limiter.limit("120 per minute")
 def receive_observation():

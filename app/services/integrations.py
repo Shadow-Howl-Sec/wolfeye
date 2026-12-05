@@ -8,15 +8,44 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
+from typing import Callable
 from typing import Any
 
 from app import db
 from app.models.audit_log import AuditAction, AuditLog
 from app.models.intel_context import IntelContext
 from app.models.ioc import IOC, IOCType
+from app.models.runtime import IntegrationSync
 from app.services.ingestion import ingest_iocs
 
 logger = logging.getLogger(__name__)
+
+
+def _track_sync(provider: str, sync_type: str, operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    sync = IntegrationSync(provider=provider, sync_type=sync_type, status="running")
+    db.session.add(sync)
+    db.session.commit()
+    try:
+        result = operation()
+    except Exception as exc:
+        db.session.rollback()
+        sync = db.session.get(IntegrationSync, sync.id)
+        if sync is None:
+            raise
+        sync.status = "failed"
+        sync.completed_at = datetime.now(timezone.utc)
+        sync.error_summary = f"{provider} {sync_type} failed ({type(exc).__name__})"
+        db.session.commit()
+        logger.error("%s %s failed (%s)", provider, sync_type, type(exc).__name__)
+        raise
+    sync.status = result.get("status", "succeeded")
+    sync.completed_at = datetime.now(timezone.utc)
+    sync.records_processed = int(result.get("fetched", 0))
+    sync.records_created = int(result.get("inserted", 0))
+    sync.records_updated = int(result.get("updated", 0))
+    db.session.commit()
+    return result
 
 
 def _misp_client(config: dict[str, Any]):
@@ -24,9 +53,9 @@ def _misp_client(config: dict[str, Any]):
     return PyMISP(config["MISP_URL"], config["MISP_KEY"], ssl=config.get("MISP_VERIFY_SSL", True))
 
 
-def pull_misp(config: dict[str, Any], limit: int = 100) -> dict[str, int]:
+def _pull_misp(config: dict[str, Any], limit: int = 100) -> dict[str, Any]:
     if not config.get("MISP_URL") or not config.get("MISP_KEY"):
-        return {"fetched": 0, "inserted": 0, "duplicates": 0, "skipped": 0}
+        return {"status": "skipped", "fetched": 0, "inserted": 0, "duplicates": 0, "skipped": 0}
     client = _misp_client(config)
     events = client.search(controller="events", limit=limit, metadata=True)
     entries: list[dict[str, Any]] = []
@@ -46,6 +75,10 @@ def pull_misp(config: dict[str, Any], limit: int = 100) -> dict[str, int]:
             "skipped": len(entries) - inserted - duplicates}
 
 
+def pull_misp(config: dict[str, Any], limit: int = 100) -> dict[str, Any]:
+    return _track_sync("misp", "pull", lambda: _pull_misp(config, limit))
+
+
 def publish_misp(ioc: IOC, config: dict[str, Any]) -> str:
     if not config.get("MISP_URL") or not config.get("MISP_KEY"):
         raise RuntimeError("MISP_URL and MISP_KEY are required")
@@ -63,9 +96,9 @@ def publish_misp(ioc: IOC, config: dict[str, Any]) -> str:
     return event_id
 
 
-def pull_opencti(config: dict[str, Any], limit: int = 100) -> dict[str, int]:
+def _pull_opencti(config: dict[str, Any], limit: int = 100) -> dict[str, Any]:
     if not config.get("OPENCTI_URL") or not config.get("OPENCTI_TOKEN"):
-        return {"fetched": 0, "inserted": 0, "duplicates": 0, "skipped": 0}
+        return {"status": "skipped", "fetched": 0, "inserted": 0, "duplicates": 0, "skipped": 0}
     from pycti import OpenCTIApiClient
     client = OpenCTIApiClient(config["OPENCTI_URL"], config["OPENCTI_TOKEN"])
     indicators = client.indicator.list(first=limit) or []
@@ -81,6 +114,10 @@ def pull_opencti(config: dict[str, Any], limit: int = 100) -> dict[str, int]:
     _store_contexts("opencti", contexts)
     return {"fetched": len(entries), "inserted": inserted, "duplicates": duplicates,
             "skipped": len(entries) - inserted - duplicates}
+
+
+def pull_opencti(config: dict[str, Any], limit: int = 100) -> dict[str, Any]:
+    return _track_sync("opencti", "pull", lambda: _pull_opencti(config, limit))
 
 
 def _store_contexts(provider: str, contexts: list[dict[str, Any]]) -> None:

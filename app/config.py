@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from datetime import timedelta
 
 # Project root (one level above this file)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -24,13 +25,29 @@ class BaseConfig:
     SECRET_KEY: str = os.getenv("SECRET_KEY", "dev-secret-key-change-in-prod")
     SESSION_COOKIE_HTTPONLY: bool = True
     SESSION_COOKIE_SAMESITE: str = "Lax"
+    PERMANENT_SESSION_LIFETIME: timedelta = timedelta(
+        seconds=int(os.getenv("SESSION_LIFETIME_SECONDS", "28800"))
+    )
 
     # SQLAlchemy
     SQLALCHEMY_TRACK_MODIFICATIONS: bool = False
+    SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}
+    AUTO_CREATE_SCHEMA: bool = os.getenv("AUTO_CREATE_SCHEMA", "true").lower() == "true"
+    SEED_DEFAULT_USERS: bool = True
+    REQUIRE_BACKGROUND_SERVICES: bool = False
 
     # Rate limiting (flask-limiter)
     RATELIMIT_DEFAULT: str = os.getenv("RATELIMIT_DEFAULT", "60") + " per minute"
-    RATELIMIT_STORAGE_URL: str = "memory://"
+    RATELIMIT_STORAGE_URI: str = os.getenv(
+        "RATELIMIT_STORAGE_URI",
+        os.getenv("RATELIMIT_STORAGE_URL", "memory://"),
+    )
+    WEB_WORKERS: int = int(os.getenv("WEB_WORKERS", "1"))
+    CORS_ORIGINS: list[str] = [
+        value.strip()
+        for value in os.getenv("CORS_ORIGINS", "").split(",")
+        if value.strip()
+    ]
 
     # Demo / admin account credentials (loaded from .env)
     DEMO_USERNAME: str = os.getenv("DEMO_USERNAME", "demo")
@@ -90,6 +107,9 @@ class BaseConfig:
     OWN_NETWORKS: list[str] = [
         value.strip() for value in os.getenv("OWN_NETWORKS", "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16").split(",") if value.strip()
     ]
+    PROTECTED_NETWORKS: list[str] = [
+        value.strip() for value in os.getenv("PROTECTED_NETWORKS", "").split(",") if value.strip()
+    ]
     FAIL_MODE: str = os.getenv("FAIL_MODE", "open")
     DRY_RUN: bool = os.getenv("DRY_RUN", "false").lower() == "true"
     BLOCKING_ENABLED: bool = os.getenv("BLOCKING_ENABLED", "true").lower() == "true"
@@ -105,6 +125,9 @@ class BaseConfig:
     FLOW_IDLE_TIMEOUT: int = int(os.getenv("FLOW_IDLE_TIMEOUT", "120"))
     FLOW_ACTIVE_TIMEOUT: int = int(os.getenv("FLOW_ACTIVE_TIMEOUT", "120"))
     FLOW_MODEL_MODE: str = os.getenv("FLOW_MODEL_MODE", "shadow")
+    FLOW_FEATURES_PARITY_VALIDATED: bool = (
+        os.getenv("FLOW_FEATURES_PARITY_VALIDATED", "false").lower() == "true"
+    )
     FLOW_ALERT_CONFIDENCE: float = float(os.getenv("FLOW_ALERT_CONFIDENCE", "0.90"))
     AUTO_BLOCK_ON_CRITICAL_IOC_MATCH: bool = os.getenv("AUTO_BLOCK_ON_CRITICAL_IOC_MATCH", "false").lower() == "true"
     EVENT_BATCH_MAX: int = int(os.getenv("EVENT_BATCH_MAX", "500"))
@@ -112,6 +135,12 @@ class BaseConfig:
 
     # Ingestion schedule (APScheduler cron-style)
     INGESTION_INTERVAL_MINUTES: int = int(os.getenv("INGESTION_INTERVAL_MINUTES", "60"))
+    WORKER_POLL_SECONDS: float = float(os.getenv("WORKER_POLL_SECONDS", "1"))
+    WORKER_HEARTBEAT_SECONDS: int = int(os.getenv("WORKER_HEARTBEAT_SECONDS", "10"))
+    WORKER_HEARTBEAT_STALE_SECONDS: int = int(
+        os.getenv("WORKER_HEARTBEAT_STALE_SECONDS", "60")
+    )
+    JOB_STALE_SECONDS: int = int(os.getenv("JOB_STALE_SECONDS", "300"))
 
 
 class DevelopmentConfig(BaseConfig):
@@ -130,6 +159,9 @@ class ProductionConfig(BaseConfig):
     DEBUG: bool = False
     TESTING: bool = False
     SESSION_COOKIE_SECURE: bool = True  # HTTPS only
+    AUTO_CREATE_SCHEMA = False
+    SEED_DEFAULT_USERS = False
+    REQUIRE_BACKGROUND_SERVICES = True
 
     SQLALCHEMY_DATABASE_URI: str = os.getenv("DATABASE_URL", "")
 

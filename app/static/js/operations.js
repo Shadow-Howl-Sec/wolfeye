@@ -1,8 +1,14 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const message = (text, kind = "success") => {
-    $("operations-message").innerHTML = text
-      ? `<div class="alert alert-${kind} py-2">${text}</div>` : "";
+    const target = $("operations-message");
+    target.replaceChildren();
+    if (text) {
+      const alert = document.createElement("div");
+      alert.className = `alert alert-${kind} py-2`;
+      alert.textContent = text;
+      target.append(alert);
+    }
   };
   const escape = (value) => String(value ?? "—").replace(/[&<>"']/g, (char) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
@@ -28,7 +34,41 @@
     $("ops-blocking").textContent = plane.blocking_enabled ? "ENABLED" : "DISABLED";
     $("ops-dry-run").textContent = plane.dry_run ? "ON" : "OFF";
     $("ops-capture").textContent = plane.capture_enabled ? (plane.capture_interface || "ON") : "DISABLED";
-    $("ops-features").textContent = plane.flow_feature_count || "—";
+    $("ops-features").textContent = plane.feature_parity_validated ? "VALIDATED" : "NOT VALIDATED";
+    const model = plane.model || {};
+    const inferenceCounts = Object.entries(plane.inference_counts || {})
+      .map(([status, count]) => `${escape(status)}: ${escape(count)}`).join(" · ");
+    $("ops-model-health").innerHTML =
+      `<div><span class="text-muted">Status</span><strong class="ms-2">${escape(model.status)}</strong></div>` +
+      `<div><span class="text-muted">Version</span><span class="ms-2 font-monospace">${escape(model.version)}</span></div>` +
+      `<div><span class="text-muted">Feature schema</span><span class="ms-2 font-monospace">${escape(model.feature_schema_version)}</span></div>` +
+      `<div><span class="text-muted">Inference results</span><span class="ms-2">${inferenceCounts || "None recorded"}</span></div>` +
+      `<div><span class="text-muted">Live parity</span><strong class="ms-2">${plane.feature_parity_validated ? "Validated" : "Not validated"}</strong></div>`;
+  }
+
+  async function loadIntegrationHistory() {
+    const result = await api("/api/integrations/sync-history?limit=5");
+    $("ops-integration-table").innerHTML = result.data.length
+      ? result.data.map((item) => `<tr><td>${escape(item.provider)}</td><td>${escape(item.status)}</td><td>${escape(item.completed_at || item.started_at)}</td></tr>`).join("")
+      : '<tr><td colspan="3" class="text-muted">No synchronization history.</td></tr>';
+  }
+
+  async function loadNodes() {
+    const result = await api("/api/enforcement/nodes");
+    $("ops-node-table").innerHTML = result.data.length
+      ? result.data.map((node) => {
+        const status = node.policy_status;
+        const versions = status ? `${status.applied_version ?? "—"} / ${status.desired_version ?? "—"}` : "—";
+        return `<tr><td>${escape(node.name)}</td><td>${escape(status?.sync_status || (node.active ? "pending" : "disabled"))}</td><td>${escape(versions)}</td></tr>`;
+      }).join("")
+      : '<tr><td colspan="3" class="text-muted">No registered nodes.</td></tr>';
+  }
+
+  async function loadAuditHistory() {
+    const result = await api("/api/system/audit?limit=8");
+    $("ops-audit-table").innerHTML = result.data.length
+      ? result.data.map((event) => `<tr><td>${escape(event.action)}</td><td>${escape(event.actor_type)}${event.actor_user_id ? ` #${escape(event.actor_user_id)}` : ""}</td><td>${escape(event.resource_type)}${event.resource_id ? ` #${escape(event.resource_id)}` : ""}</td><td>${escape(event.created_at)}</td></tr>`).join("")
+      : '<tr><td colspan="4" class="text-muted">No audit events recorded.</td></tr>';
   }
 
   async function loadLists() {
@@ -113,8 +153,17 @@
   });
 
   async function refresh() {
-    try { await Promise.all([loadHealth(), loadLists(), loadReviews()]); }
-    catch (error) { message(error.message, "danger"); }
+    const tasks = [
+      loadHealth(),
+      loadLists(),
+      loadReviews(),
+      loadIntegrationHistory(),
+      loadNodes(),
+      loadAuditHistory(),
+    ];
+    const results = await Promise.allSettled(tasks);
+    const failures = results.filter((result) => result.status === "rejected");
+    if (failures.length) message(failures[0].reason.message, "danger");
   }
   $("review-status")?.addEventListener("change", loadReviews);
   $("operations-refresh")?.addEventListener("click", refresh);

@@ -16,7 +16,9 @@ from flask import Flask
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
+from flask_wtf.csrf import CSRFProtect
 from sqlalchemy import text
 
 # ---------------------------------------------------------------------------
@@ -25,6 +27,8 @@ from sqlalchemy import text
 
 db = SQLAlchemy()
 limiter = Limiter(key_func=get_remote_address)
+migrate = Migrate(compare_type=True)
+csrf = CSRFProtect()
 
 
 def create_app(config_name: str | None = None) -> Flask:
@@ -48,6 +52,8 @@ def create_app(config_name: str | None = None) -> Flask:
     env = config_name or os.getenv("FLASK_ENV", "development")
     cfg = config_map.get(env, config_map["development"])
     app.config.from_object(cfg)
+    if env == "production":
+        _validate_production_config(app)
 
     # Ensure the instance folder exists (SQLite database lives here in dev)
     os.makedirs(app.instance_path, exist_ok=True)
@@ -56,8 +62,11 @@ def create_app(config_name: str | None = None) -> Flask:
     # Extensions
     # ------------------------------------------------------------------
     db.init_app(app)
+    migrate.init_app(app, db)
     limiter.init_app(app)
-    CORS(app, supports_credentials=True)
+    csrf.init_app(app)
+    if app.config.get("CORS_ORIGINS"):
+        CORS(app, origins=app.config["CORS_ORIGINS"], supports_credentials=True)
 
     # ------------------------------------------------------------------
     # Blueprints
@@ -95,26 +104,28 @@ def create_app(config_name: str | None = None) -> Flask:
     with app.app_context():
         # Import models so SQLAlchemy is aware of them before create_all()
         importlib.import_module("app.models")
-        db.create_all()
-        _migrate_sqlite_schema()
-        _seed_default_users(app)
+        if app.config.get("AUTO_CREATE_SCHEMA", False):
+            db.create_all()
+            _migrate_sqlite_schema()
+        if (
+            app.config.get("AUTO_CREATE_SCHEMA", False)
+            and app.config.get("SEED_DEFAULT_USERS", False)
+        ):
+            _seed_default_users(app)
 
     if app.config.get("INLINE_ENABLED") and not app.config.get("TESTING"):
         from app.services.inline import FlaskInlineMiddleware, build_policy
+        from app.services.node_sync import start_policy_sync
 
+        policy = build_policy(app.config)
         app.wsgi_app = FlaskInlineMiddleware(
             app.wsgi_app,
-            build_policy(app.config),
+            policy,
             mode=app.config.get("NODE_MODE", "gateway"),
             node_id=app.config.get("NODE_NAME", "default-node"),
         )
-
-    # ------------------------------------------------------------------
-    # Scheduler — start background jobs (skip during testing)
-    # ------------------------------------------------------------------
-    if not app.config.get("TESTING"):
-        from app.services.scheduler import start_scheduler
-        start_scheduler(app)
+        if app.config.get("CONTROL_PLANE_URL") and app.config.get("NODE_TOKEN"):
+            start_policy_sync(app, policy.lists)
 
     # ------------------------------------------------------------------
     # Logging
@@ -226,3 +237,29 @@ def _seed_default_users(app: Flask) -> None:
         db.session.add(admin)
 
     db.session.commit()
+
+
+def _validate_production_config(app: Flask) -> None:
+    """Fail closed when required production secrets or persistence are absent."""
+    secret_key = app.config.get("SECRET_KEY", "")
+    database_uri = str(app.config.get("SQLALCHEMY_DATABASE_URI", ""))
+    if (
+        not secret_key
+        or len(secret_key) < 32
+        or "change-me" in secret_key.lower()
+        or secret_key == "dev-secret-key-change-in-prod"
+    ):
+        raise RuntimeError("Production requires a SECRET_KEY of at least 32 characters.")
+    if database_uri.startswith("postgres://"):
+        database_uri = database_uri.replace("postgres://", "postgresql+psycopg://", 1)
+    elif database_uri.startswith("postgresql://"):
+        database_uri = database_uri.replace("postgresql://", "postgresql+psycopg://", 1)
+    if not database_uri.startswith("postgresql+psycopg://"):
+        raise RuntimeError("Production requires a PostgreSQL DATABASE_URL.")
+    if app.config.get("WEB_WORKERS", 1) > 1 and app.config.get(
+        "RATELIMIT_STORAGE_URI", "memory://"
+    ).startswith("memory://"):
+        raise RuntimeError(
+            "Multiple web workers require a shared RATELIMIT_STORAGE_URI."
+        )
+    app.config["SQLALCHEMY_DATABASE_URI"] = database_uri

@@ -9,28 +9,23 @@ from flask import Blueprint, jsonify, request, session
 
 from app import db
 from app.models.block_entry import BlockEntry
-from app.models.config_setting import ConfigSetting
 from app.models.event_log import EventLog
 from app.models.flow_record import FlowRecord
 from app.models.ioc import IOC, IOCType
+from app.models.runtime import InferenceResult, ModelRegistry
 from app.models.threat_detection import ThreatDetection
-from app.routes.auth import analyst_required
+from app.routes.auth import analyst_required, login_required
 from app.services.alerting import create_alert_if_needed
+from app.services.audit_events import add_audit_event
+from app.services.inference import queue_or_skip_flow_inference
 from app.services.packet_analysis import PacketValidationError, analyze_packet
+from app.services.policy import create_policy_snapshot
 
 detections_bp = Blueprint("detections", __name__, url_prefix="/api/detections")
 
 
-def _list_version() -> None:
-    setting = ConfigSetting.query.filter_by(key="enforcement_list_version").first()
-    if setting is None:
-        setting = ConfigSetting(key="enforcement_list_version", value="2")
-        db.session.add(setting)
-    else:
-        setting.value = str(int(setting.value or 1) + 1)
-
-
 @detections_bp.route("/analyze", methods=["POST"])
+@analyst_required
 def analyze():
     payload = request.get_json(silent=True)
     if isinstance(payload, dict) and isinstance(payload.get("packets"), list):
@@ -53,7 +48,10 @@ def analyze():
             dst_ip=result.destination_ip,
             ports=f"{result.source_port or ''}->{result.destination_port or ''}",
             protocol=result.protocol,
-            features=json.dumps(result.features),
+            features=json.dumps({
+                "packet_analysis": result.features,
+                "model_features": packet.get("flow_features"),
+            }),
         )
         db.session.add(flow)
         db.session.flush()
@@ -86,15 +84,58 @@ def analyze():
             payload=json.dumps(result.to_dict()),
         ))
         db.session.commit()
-        results.append({**result.to_dict(), "detection_id": detection.id, "alert_id": alert.id if alert else None})
+        inference = queue_or_skip_flow_inference(flow, packet.get("flow_features"))
+        db.session.commit()
+        results.append({
+            **result.to_dict(),
+            "detection_id": detection.id,
+            "alert_id": alert.id if alert else None,
+            "inference_status": inference.inference_status,
+            "inference_skip_reason": inference.skip_reason,
+        })
     return jsonify({"accepted": len(results), "results": results}), 202
 
 
 @detections_bp.route("", methods=["GET"])
+@login_required
 def list_detections():
     limit = min(max(request.args.get("limit", 50, type=int), 1), 100)
     rows = ThreatDetection.query.order_by(ThreatDetection.created_at.desc()).limit(limit).all()
     return jsonify({"data": [row.to_dict() for row in rows]}), 200
+
+
+@detections_bp.route("/inference", methods=["GET"])
+@login_required
+def list_inference_results():
+    limit = min(max(request.args.get("limit", 50, type=int), 1), 100)
+    rows = (
+        InferenceResult.query
+        .order_by(InferenceResult.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    model_ids = {row.model_registry_id for row in rows if row.model_registry_id is not None}
+    models = (
+        ModelRegistry.query.filter(ModelRegistry.id.in_(model_ids)).all()
+        if model_ids else []
+    )
+    model_versions = {model.id: model.model_version for model in models}
+    return jsonify({
+        "data": [
+            {
+                "id": row.id,
+                "flow_record_id": row.flow_record_id,
+                "model_version": model_versions.get(row.model_registry_id),
+                "prediction_class": row.prediction_class,
+                "confidence": row.confidence,
+                "status": row.inference_status,
+                "skip_reason": row.skip_reason,
+                "latency_ms": row.latency_ms,
+                "created_at": row.created_at.isoformat(),
+            }
+            for row in rows
+        ]
+    }), 200
 
 
 @detections_bp.route("/<int:detection_id>/block", methods=["POST"])
@@ -125,6 +166,18 @@ def block_detection(detection_id: int):
     db.session.add(entry)
     detection.blocked = True
     detection.decision = "blocked"
-    _list_version()
+    db.session.flush()
+    policy = create_policy_snapshot(session.get("username", "analyst"))
+    add_audit_event(
+        "policy.block_created",
+        "block_entry",
+        entry.id,
+        after=entry.to_dict(),
+    )
     db.session.commit()
-    return jsonify({"message": "Threat blocked", "entry": entry.to_dict(), "detection": detection.to_dict()}), 201
+    return jsonify({
+        "message": "Threat blocked",
+        "entry": entry.to_dict(),
+        "detection": detection.to_dict(),
+        "policy_version": policy.version_number,
+    }), 201

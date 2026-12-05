@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="{% block meta_description %}WolfEye — AI-Powered Threat Intelligence & Incident Response Platform{% endblock %}" />
+  <meta name="csrf-token" content="{{ csrf_token() }}" />
   <title>{% block title %}WolfEye{% endblock %} | WolfEye TI</title>
 
   <!-- Bootstrap 5 -->
@@ -86,6 +87,7 @@
       </div>
       {% if session.get('user_id') %}
       <form action="{{ url_for('auth.logout') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
         <button type="submit" class="btn btn-sm btn-outline-secondary w-100 mt-2">
           <i class="bi bi-box-arrow-right"></i> Sign out
         </button>

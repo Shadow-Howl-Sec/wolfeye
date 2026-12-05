@@ -12,11 +12,14 @@ from datetime import datetime, timezone
 from flask import Blueprint, jsonify, request, session
 
 from app import db
+from app.models.allow_entry import AllowEntry
 from app.models.alert import Alert, AlertStatus
 from app.models.audit_log import AuditAction, AuditLog
 from app.models.block_entry import BlockEntry
 from app.models.review_item import ReviewItem
-from app.routes.auth import analyst_required
+from app.routes.auth import analyst_required, login_required
+from app.services.audit_events import add_audit_event
+from app.services.policy import create_policy_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,7 @@ def _build_review_item(alert: Alert) -> ReviewItem:
 
 
 @review_bp.route("", methods=["GET"])
+@login_required
 def list_review_items():
     """List expert review items filtered by status, severity, or IOC."""
     query = ReviewItem.query.join(ReviewItem.alert)
@@ -104,6 +108,7 @@ def create_review_item(alert_id: int):
 
 
 @review_bp.route("/<int:review_id>", methods=["GET"])
+@login_required
 def get_review_item(review_id: int):
     """View the detailed evidence for a review item."""
     item = ReviewItem.query.get_or_404(review_id)
@@ -161,6 +166,14 @@ def block_review_item(review_id: int):
         detail=f"Review item {review_id} blocked: {reason}",
     )
     db.session.add(audit)
+    db.session.flush()
+    policy = create_policy_snapshot(session.get("username", "analyst"))
+    add_audit_event(
+        "review.blocked",
+        "review_item",
+        item.id,
+        after={"status": item.status, "policy_version": policy.version_number},
+    )
     db.session.commit()
 
     return jsonify({"message": "Review item blocked", "entry": entry.to_dict(), "item": item.to_dict()}), 200
@@ -185,11 +198,12 @@ def clear_review_item(review_id: int):
             from datetime import timedelta
             expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
 
+    policy = None
     if data.get("allow") is not False:
         kind = _parse_subject_kind(item.subject)
         allow = item.subject
         db.session.add(
-            __import__("app.models.allow_entry", fromlist=["AllowEntry"]).AllowEntry(
+            AllowEntry(
                 kind=kind,
                 value=allow,
                 reason=reason,
@@ -197,6 +211,8 @@ def clear_review_item(review_id: int):
                 expires_at=expires_at,
             )
         )
+        db.session.flush()
+        policy = create_policy_snapshot(session.get("username", "analyst"))
 
     item.status = "cleared"
     item.decided_by = session.get("username", "analyst")
@@ -211,5 +227,17 @@ def clear_review_item(review_id: int):
             detail=f"Review item {review_id} cleared: {reason}",
         )
     )
+    add_audit_event(
+        "review.cleared",
+        "review_item",
+        item.id,
+        after={
+            "status": item.status,
+            "policy_version": policy.version_number if policy else None,
+        },
+    )
     db.session.commit()
-    return jsonify({"message": "Review item cleared", "item": item.to_dict()}), 200
+    response = {"message": "Review item cleared", "item": item.to_dict()}
+    if policy is not None:
+        response["policy_version"] = policy.version_number
+    return jsonify(response), 200

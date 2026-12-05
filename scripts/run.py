@@ -1,4 +1,4 @@
-"""Cross-platform local launcher for the WolfEye backend and dashboard."""
+"""Cross-platform local launcher for WolfEye services."""
 
 from __future__ import annotations
 
@@ -15,18 +15,17 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the WolfEye Flask API, Streamlit dashboard, or both."
+        description="Run the WolfEye Flask web service or scheduler."
     )
     parser.add_argument(
         "service",
-        choices=("backend", "dashboard", "all"),
+        choices=("backend", "worker", "scheduler"),
         nargs="?",
-        default="all",
-        help="Service to run (default: all).",
+        default="backend",
+        help="Service to run (default: backend).",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address.")
     parser.add_argument("--backend-port", type=int, default=5000)
-    parser.add_argument("--dashboard-port", type=int, default=8501)
     return parser
 
 
@@ -44,24 +43,16 @@ def command_for(service: str, args: argparse.Namespace) -> list[str]:
             "--port",
             str(args.backend_port),
         ]
+    module = "scripts.worker" if service == "worker" else "scripts.scheduler"
     return [
         sys.executable,
         "-m",
-        "streamlit",
-        "run",
-        str(PROJECT_ROOT / "app.py"),
-        "--server.address",
-        args.host,
-        "--server.port",
-        str(args.dashboard_port),
-        "--server.headless",
-        "true",
+        module,
     ]
 
 
 def run(service: str, args: argparse.Namespace) -> int:
     processes: list[subprocess.Popen[bytes]] = []
-    services = ("backend", "dashboard") if service == "all" else (service,)
 
     def stop_processes(*_: object) -> None:
         for process in processes:
@@ -75,18 +66,10 @@ def run(service: str, args: argparse.Namespace) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, stop_processes)
 
-    for name in services:
-        print(f"Starting {name}...", flush=True)
-        processes.append(
-            subprocess.Popen(command_for(name, args), cwd=PROJECT_ROOT)
-        )
-
-    if service == "all":
-        print(
-            f"Backend: http://{args.host}:{args.backend_port}\n"
-            f"Dashboard: http://{args.host}:{args.dashboard_port}",
-            flush=True,
-        )
+    print(f"Starting {service}...", flush=True)
+    processes.append(subprocess.Popen(command_for(service, args), cwd=PROJECT_ROOT))
+    if service == "backend":
+        print(f"Web console: http://{args.host}:{args.backend_port}", flush=True)
 
     try:
         while True:

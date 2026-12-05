@@ -245,23 +245,35 @@ cp .env.example .env
 Set a strong production `SECRET_KEY` and replace the default administrator
 password before exposing the service.
 
-### Run
+Production does not create schema or seed demonstration accounts. Apply
+database migrations with `flask --app "app:create_app('production')" db upgrade`,
+then create an administrator with:
 
-Run both the Flask API and Streamlit dashboard:
-
-```bash
-python scripts/run.py all
+```powershell
+$env:FLASK_ENV = "production"
+python -m scripts.create_user --username admin --role admin
 ```
 
-Run one service:
+The command prompts for the password instead of exposing it in shell history.
+
+### Run
+
+Run the Flask web application:
 
 ```bash
 python scripts/run.py backend
-python scripts/run.py dashboard
 ```
 
-The launcher uses the active Python interpreter and works on Windows, Linux,
-and macOS.
+Run the dedicated worker and scheduler separately:
+
+```bash
+python scripts/run.py worker
+python scripts/run.py scheduler
+```
+
+The scheduler must run as one process, not once per Gunicorn worker. The
+database-backed queue persists scheduled tasks for the worker. The launcher
+uses the active Python interpreter and works on Windows, Linux, and macOS.
 
 ### Health checks
 
@@ -286,6 +298,8 @@ Copy [.env.example](.env.example) to `.env`. The most important settings are:
 | `RATE_LIMIT_CONNECTIONS` | New connections allowed per source | `50` |
 | `RATE_WINDOW_SECONDS` | Sliding-window size | `10` |
 | `FLOW_MODEL_MODE` | `shadow` or `advisory` | `shadow` |
+| `FLOW_FEATURES_PARITY_VALIDATED` | Explicitly attest that live extractor parity has been validated | `false` |
+| `PROTECTED_NETWORKS` | Source networks excluded from automated blocking | empty |
 | `CAPTURE_ENABLED` | Enable optional packet capture | `false` |
 | `CAPTURE_INTERFACE` | Capture interface name | empty |
 | `CAPTURE_FILTER` | Optional BPF capture filter | empty |
@@ -308,6 +322,17 @@ OPENCTI_TOKEN=
 
 Do not commit `.env` or any credential-bearing configuration.
 
+Browser write requests require the CSRF token rendered on `/login` in the
+`X-CSRFToken` header. Machine-to-machine node requests use
+`X-WolfEye-Node` and `X-WolfEye-Node-Token` headers. Register nodes through
+the admin API; the returned token is shown only once.
+
+When `INLINE_ENABLED`, `CONTROL_PLANE_URL`, and `NODE_TOKEN` are configured,
+the web process starts a policy polling thread. It begins in fail-open mode,
+validates the policy checksum, atomically applies snapshots, and acknowledges
+the applied version. Production configuration permits one web worker for this
+in-process state and the default in-memory rate limiter.
+
 ---
 
 ## API overview
@@ -318,6 +343,7 @@ Do not commit `.env` or any credential-bearing configuration.
 | `POST` | `/api/auth/logout` | End a session |
 | `GET` | `/api/auth/me` | Inspect the current user |
 | `GET` | `/api/system/health` | Database, scheduler, and data-plane status |
+| `GET` | `/api/system/audit` | Read recent security audit events (analyst/admin) |
 | `GET` | `/api/iocs` | Search and list indicators |
 | `GET` | `/api/alerts` | List alerts with filters and pagination |
 | `POST` | `/api/review/alerts/<id>` | Add an alert to expert review |
@@ -327,6 +353,15 @@ Do not commit `.env` or any credential-bearing configuration.
 | `GET` | `/api/enforcement/lists` | Fetch blocklist and allowlist snapshots |
 | `POST` | `/api/enforcement/blocks` | Create a block entry |
 | `POST` | `/api/enforcement/allows` | Create an allow entry |
+| `GET` | `/api/enforcement/nodes` | View registered node sync status (analyst/admin) |
+| `POST` | `/api/enforcement/nodes` | Register a node and issue its one-time token (admin) |
+| `POST` | `/api/enforcement/policy/ack` | Acknowledge a checksummed snapshot (node token) |
+| `POST` | `/api/enforcement/policy/emergency-disable` | Disable deterministic enforcement (admin) |
+| `POST` | `/api/enforcement/policy/rollback/<version>` | Restore an earlier policy as a new version (admin) |
+| `POST` | `/api/integrations/misp/pull` | Queue MISP synchronization (admin) |
+| `POST` | `/api/integrations/opencti/pull` | Queue OpenCTI synchronization (admin) |
+| `GET` | `/api/integrations/sync-history` | View provider sync results (analyst/admin) |
+| `GET` | `/api/integrations/jobs/<id>` | Poll a queued integration job (admin) |
 | `POST` | `/api/detections/analyze` | Analyze one flow or a batch of flows |
 | `GET` | `/api/detections` | List recent packet detections |
 | `POST` | `/api/observations` | Ingest metadata-only host observations |
@@ -335,23 +370,88 @@ Packet analysis accepts metadata such as source/destination IP, protocol, ports,
 packet count, byte count, duration, and TCP flags. Request bodies and packet
 payloads are intentionally outside the API contract.
 
+The Operations page surfaces worker/scheduler health, model and inference
+status, integration sync history, node policy synchronization, and recent audit
+events. Health, sync-history, and node status are read-only for analysts;
+administrative mutations remain role-protected.
+
 ---
 
 ## Packet capture and flow ML
 
-The live flow accumulator emits the 52 model features defined by the
-CICIDS2017 preprocessing artifact, including:
+The CNN-LSTM was trained on CICIDS2017. Its preprocessing uses the persisted
+`StandardScaler` and this exact ordered 52-feature schema (also recorded in
+[`preprocessing_info.json`](ml/outputs/preprocessing_info.json)):
 
-- Packet and byte counts.
-- Forward and backward packet-length statistics.
-- Flow and direction-specific rates.
-- Inter-arrival-time statistics.
-- TCP flags and header lengths.
-- Window sizes and active/idle timing metrics.
+```text
+01 Destination Port
+02 Flow Duration
+03 Total Fwd Packets
+04 Total Length of Fwd Packets
+05 Fwd Packet Length Max
+06 Fwd Packet Length Min
+07 Fwd Packet Length Mean
+08 Fwd Packet Length Std
+09 Bwd Packet Length Max
+10 Bwd Packet Length Min
+11 Bwd Packet Length Mean
+12 Bwd Packet Length Std
+13 Flow Bytes/s
+14 Flow Packets/s
+15 Flow IAT Mean
+16 Flow IAT Std
+17 Flow IAT Max
+18 Flow IAT Min
+19 Fwd IAT Total
+20 Fwd IAT Mean
+21 Fwd IAT Std
+22 Fwd IAT Max
+23 Fwd IAT Min
+24 Bwd IAT Total
+25 Bwd IAT Mean
+26 Bwd IAT Std
+27 Bwd IAT Max
+28 Bwd IAT Min
+29 Fwd Header Length
+30 Bwd Header Length
+31 Fwd Packets/s
+32 Bwd Packets/s
+33 Min Packet Length
+34 Max Packet Length
+35 Packet Length Mean
+36 Packet Length Std
+37 Packet Length Variance
+38 FIN Flag Count
+39 PSH Flag Count
+40 ACK Flag Count
+41 Average Packet Size
+42 Subflow Fwd Bytes
+43 Init_Win_bytes_forward
+44 Init_Win_bytes_backward
+45 act_data_pkt_fwd
+46 min_seg_size_forward
+47 Active Mean
+48 Active Max
+49 Active Min
+50 Idle Mean
+51 Idle Max
+52 Idle Min
+```
 
-The model artifacts are loaded lazily. A missing or invalid model artifact is an
-operational error and should be fixed before enabling advisory mode; it is not
-converted into an automatic block decision.
+The model input shape is `(1, 52, 1)`. Feature names/order, numeric types,
+finite values, scaler width, and model input shape are checked; missing values
+are never replaced with zero. Artifact checksums, model version, inference
+outcome, confidence, and skip/failure reasons are persisted. Results are
+available from `GET /api/detections/inference`.
+
+The repository includes an experimental packet-metadata accumulator, but its
+flow-direction, active/idle, and dataset-extraction parity against CICIDS2017
+has **not** been validated. It is not automatically wired to a trusted live
+flow source. Consequently `FLOW_FEATURES_PARITY_VALIDATED=false` by default
+and live inference is persisted as skipped with an explicit reason. Do not
+enable inference until a separate dataset/flow parity evaluation validates
+each feature definition and unit. Model output remains advisory and cannot
+authorize blocking.
 
 ### Required permissions
 
@@ -390,6 +490,29 @@ or provider-level DDoS protection is required for link saturation.
 Review and validate `TRUSTED_PROXIES` before relying on forwarded client IP
 headers. An incorrect proxy trust configuration can cause rate limits and
 enforcement decisions to be applied to the wrong source address.
+
+## Database backups and recovery
+
+For PostgreSQL, configure `PGSERVICE` with the deployment's approved
+connection settings and credentials stored outside the repository. Schedule
+encrypted, access-controlled backups to storage separate from the database:
+
+```bash
+pg_dump --format=custom --no-owner --file=wolfeye.dump wolfeye
+```
+
+Test recovery into a separate, isolated database before relying on a backup:
+
+```bash
+createdb wolfeye_restore_test
+pg_restore --no-owner --dbname=wolfeye_restore_test wolfeye.dump
+```
+
+Run `flask db upgrade` and the application health checks against the restored
+database, compare critical table counts, then remove the isolated test database
+after validation. Never use `--clean` against a live database as a routine
+restore step. Define backup frequency, retention, encryption, access control,
+and recovery objectives in the deployment runbook.
 
 ---
 

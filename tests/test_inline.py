@@ -37,6 +37,50 @@ class InlinePolicyTests(unittest.TestCase):
         self.assertFalse(result.allowed)
         self.assertTrue(result.rate.exceeded)
 
+    def test_dry_run_rate_excess_is_allowed_and_not_blocked(self):
+        policy = self.policy(dry_run=True)
+        request = InlineRequest(source_ip="203.0.113.10")
+
+        policy.evaluate(request)
+        result = policy.evaluate(request)
+
+        self.assertEqual(result.decision, InlineDecision.DRY_RUN_BLOCKED)
+        self.assertTrue(result.allowed)
+
+    def test_dry_run_explicit_blocklist_match_is_allowed(self):
+        policy = InlinePolicy(
+            lists=EnforcementLists(),
+            rate_engine=RateEngine(),
+            blocking_enabled=True,
+            dry_run=True,
+        )
+        policy.lists.replace(
+            allowlist=[],
+            blocklist=[ListEntry(kind="ip", value="203.0.113.8")],
+            version=1,
+        )
+        result = policy.evaluate(InlineRequest(source_ip="203.0.113.8"))
+        self.assertEqual(result.decision, InlineDecision.DRY_RUN_BLOCKED)
+        self.assertTrue(result.allowed)
+        self.assertFalse(result.automatically_blocked)
+
+    def test_protected_source_is_excluded_from_explicit_and_rate_blocks(self):
+        policy = InlinePolicy(
+            lists=EnforcementLists(),
+            rate_engine=RateEngine(requests_limit=1, own_networks=()),
+            protected_networks=("203.0.113.8/32",),
+        )
+        policy.lists.replace(
+            allowlist=[],
+            blocklist=[ListEntry(kind="ip", value="203.0.113.8")],
+            version=1,
+        )
+        request = InlineRequest(source_ip="203.0.113.8")
+        policy.evaluate(request)
+        result = policy.evaluate(request)
+        self.assertTrue(result.allowed)
+        self.assertFalse(result.automatically_blocked)
+
     def test_shadow_model_result_does_not_enter_review(self):
         policy = self.policy(model_scorer=lambda request: {
             "mode": "shadow",

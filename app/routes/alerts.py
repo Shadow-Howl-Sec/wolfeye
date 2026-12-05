@@ -16,7 +16,7 @@ from flask import Blueprint, jsonify, request, session, Response
 
 from app import limiter
 from app.models.alert import Alert, AlertSeverity, AlertStatus
-from app.routes.auth import login_required, admin_required
+from app.routes.auth import analyst_required, login_required
 from app.services.playbooks import resolve_alert
 from app.services.reports import build_incident_report
 
@@ -29,6 +29,7 @@ PAGE_SIZE_MAX = 100
 
 
 @alerts_bp.route("", methods=["GET"])
+@login_required
 def list_alerts():
     """
     List alerts with optional severity/status filtering and pagination.
@@ -86,6 +87,7 @@ def list_alerts():
 
 
 @alerts_bp.route("/<int:alert_id>", methods=["GET"])
+@login_required
 def get_alert(alert_id: int):
     """Return a single alert with its linked IOC."""
     alert = Alert.query.get_or_404(alert_id)
@@ -93,7 +95,7 @@ def get_alert(alert_id: int):
 
 
 @alerts_bp.route("/<int:alert_id>/resolve", methods=["POST"])
-@admin_required
+@analyst_required
 @limiter.limit("30 per minute")
 def resolve(alert_id: int):
     """
@@ -115,6 +117,7 @@ def resolve(alert_id: int):
 
 
 @alerts_bp.route("/<int:alert_id>/report", methods=["GET"])
+@login_required
 def report(alert_id: int):
     """Generate a PDF incident report for an alert."""
     try:
