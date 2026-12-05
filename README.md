@@ -1,387 +1,222 @@
 # WolfEye
 
-> **Inline threat intelligence and response for applications, hosts, and network flows.**
+WolfEye is a Flask-based threat-intelligence and response platform for
+application traffic and network-flow metadata. It combines indicator
+ingestion, enrichment, analysis, analyst review, and deterministic enforcement.
 
-WolfEye is a cross-platform security platform that combines threat-feed ingestion,
-indicator enrichment, flow analysis, expert review, and deterministic enforcement.
-It can operate as an application middleware layer, a reverse-proxy data-plane
-component, or a local host protection service.
+**Safety model:** threat intelligence and machine-learning results are evidence,
+not automatic block decisions. Traffic is blocked only by an explicitly
+configured enforcement rule, such as a blocklist match or a rate-limit rule.
+Model predictions cannot block traffic.
 
-The design principle is simple:
+## What it provides
 
-- **Threat intelligence and machine learning provide evidence.**
-- **Human experts decide what to do with suspicious activity.**
-- **Only explicit blocklists and rate-based abuse rules block automatically.**
-
-This separation prevents an uncertain model prediction from becoming an
-unreviewed production outage.
-
----
-
-## Contents
-
-- [Capabilities](#capabilities)
-- [Architecture](#architecture)
-- [Decision model](#decision-model)
-- [Deployment modes](#deployment-modes)
-- [Web console](#web-console)
-- [Quick start](#quick-start)
-- [Configuration](#configuration)
-- [API overview](#api-overview)
-- [Packet capture and flow ML](#packet-capture-and-flow-ml)
-- [Security and privacy boundaries](#security-and-privacy-boundaries)
-- [Development](#development)
-- [Project layout](#project-layout)
-- [Production guidance](#production-guidance)
-- [License](#license)
-
----
-
-## Capabilities
-
-### Inline request enforcement
-
-WolfEye evaluates request metadata before it reaches the protected application.
-It can inspect source IPs, destination information, hosts, URLs, ports, protocol
-metadata, request paths, and flow statistics when those values are visible to the
-selected deployment mode.
-
-### Threat intelligence
-
-The platform supports:
-
-- Local IOC storage and deduplication.
-- URLhaus, ThreatFox, MalwareBazaar, and Feodo Tracker ingestion.
-- Optional VirusTotal, AbuseIPDB, and Shodan enrichment.
-- Optional MISP and OpenCTI synchronization.
-- Risk scoring, anomaly scoring, alerts, and audit records.
-
-### Expert review
-
-Suspicious but non-DoS activity is allowed through immediately and can be placed
-in the review queue. An analyst or administrator can then:
-
-- Block an IP, CIDR range, domain, or URL prefix.
-- Clear the item and optionally create an allowlist entry.
-- Apply an optional expiry time.
-- Record a reason and retain an auditable decision trail.
-
-### Automated abuse protection
-
-The local sliding-window rate engine detects repeated requests and connection
-abuse from a source. Rate violations can be blocked automatically, with
-escalating block durations.
-
-### Live flow analysis
-
-The packet-capture module accumulates the complete 52-feature CICIDS2017 flow
-vector expected by the existing CNN-LSTM model. Payloads are not stored or
-submitted to the model.
-
----
+- A Flask web console and JSON API for indicators, alerts, detections,
+  investigations, policy, and operations.
+- Threat-feed ingestion from URLhaus, ThreatFox, MalwareBazaar, and Feodo
+  Tracker, with IOC normalization, deduplication, and provider sync history.
+- Optional VirusTotal, AbuseIPDB, Shodan, MISP, and OpenCTI integrations.
+- A database-backed job queue with idempotency, bounded retries, stale-job
+  recovery, and worker heartbeats.
+- Separate web, worker, and scheduler processes.
+- Versioned enforcement snapshots with checksums, node authentication,
+  acknowledgements, rollback, and emergency disable.
+- Optional metadata-only packet capture and a backend inference interface for
+  the existing CNN-LSTM model.
 
 ## Architecture
 
 ```text
-                         ┌─────────────────────────┐
-                         │      WolfEye Console    │
-                         │ alerts · review · lists │
-                         └────────────┬────────────┘
-                                      │
-                         ┌────────────▼────────────┐
-                         │       Control plane     │
-                         │ Flask API · SQLite/SQL  │
-                         │ feeds · enrichment · ML │
-                         └────────────┬────────────┘
-                                      │ list snapshots
-                                      │ alerts / telemetry
-┌───────────────┐       ┌────────────▼────────────┐       ┌───────────────┐
-│ Client / host │──────▶│      Inline data plane  │──────▶│ Protected app │
-└───────────────┘       │ gateway · middleware    │       └───────────────┘
-                        │ host capture · rate     │
-                        └─────────────────────────┘
+Browser ──> Flask web/API ──> SQLAlchemy ──> SQLite (development)
+                                 │             PostgreSQL (production)
+                                 ├── durable job queue ──> Worker
+                                 └── scheduled jobs <──── Scheduler
+
+Protected application <── Inline data plane ──> policy snapshots
+                                  │
+                           optional capture
 ```
 
-The control plane manages intelligence, persistence, review, and reporting. The
-data plane performs the low-latency decision that is safe to make synchronously.
-This separation allows the data plane to continue using its last known
-enforcement snapshot when control-plane synchronization is delayed.
+The web process handles requests and persists work. The worker performs
+feed-sync, enrichment, inference, and other queued jobs. The scheduler creates
+periodic jobs and must run as one process, not once per web worker. Registered
+nodes retrieve checksummed policy snapshots and report their applied version.
 
----
-
-## Decision model
-
-WolfEye uses the following precedence:
-
-| Signal | Immediate result | Requires expert review |
-|---|---|---|
-| Active IP, CIDR, domain, or URL-prefix blocklist match | Block | No |
-| Repeated-request or connection rate violation | Block automatically | No |
-| Threat-intelligence match | Allow and alert | Yes |
-| Advisory ML result | Allow and alert | Yes |
-| Shadow ML result | Allow and log | No |
-| No signal | Allow | No |
-
-`DRY_RUN=true` changes an automatic rate/blocklist rejection into a recorded
-would-block decision. It does not change expert review behavior.
-
-The CNN-LSTM is trained on CICIDS2017 lab traffic. Live traffic is therefore
-treated as a domain-shifted input and starts in `shadow` mode. Evaluate locally
-captured benign traffic before enabling `advisory` mode. Even in advisory mode,
-the model cannot block traffic by itself.
-
----
-
-## Deployment modes
-
-### 1. Reverse-proxy gateway
-
-Place the gateway in front of an application. The gateway owns the request
-boundary and can inspect URLs and request metadata when it terminates TLS.
-Configure:
-
-```ini
-NODE_MODE=gateway
-UPSTREAM_URLS=http://127.0.0.1:5000
-LISTEN_HOST=0.0.0.0
-LISTEN_PORT=8080
-INLINE_ENABLED=true
-```
-
-### 2. Flask middleware
-
-Wrap a Flask WSGI application with `FlaskInlineMiddleware`:
-
-```python
-from app.services.inline import FlaskInlineMiddleware, build_policy
-
-application.wsgi_app = FlaskInlineMiddleware(
-    application.wsgi_app,
-    build_policy(application.config),
-    mode="middleware",
-    node_id="app-node-01",
-)
-```
-
-This is the first supported in-application integration target. TLS must terminate
-at the application or middleware layer for full URL visibility.
-
-### 3. Local host mode
-
-Use host mode for personal protection or a single-machine deployment. It combines
-the local inline adapter with optional packet capture:
-
-```ini
-NODE_MODE=host
-INLINE_ENABLED=true
-CAPTURE_ENABLED=true
-CAPTURE_INTERFACE=
-CAPTURE_FILTER=
-```
-
-Capture is disabled by default. Enable it only after reviewing operating-system
-permissions and the privacy requirements of the environment.
-
----
-
-## Web console
-
-Start the backend and open:
-
-```text
-http://127.0.0.1:5000/login
-```
-
-The console includes:
-
-- **Dashboard** — operational posture and node telemetry.
-- **IOCs** — searchable indicator inventory and exports.
-- **Alerts** — prioritized threat alerts with review handoff.
-- **Packet detections** — metadata-only flow detections and analyst blocking.
-- **Operations** — health, deployment status, review decisions, enforcement-list
-  management, and interactive flow analysis.
-- **Threat map** — geographic threat context where available.
-- **Reports** — CSV, JSON, and incident-report exports.
-
-Write actions require an analyst or administrator session. Read-only users can
-inspect data without modifying enforcement state.
-
----
-
-## Quick start
-
-### Requirements
+## Requirements
 
 - Python 3.11–3.14.
 - `pip`.
-- Elevated packet-capture privileges only if capture is enabled.
+- PostgreSQL for a production deployment.
+- Elevated OS privileges and Npcap/BPF support only when packet capture is
+  enabled.
+
+## Quick start
 
 ### Install
 
-```bash
-git clone https://github.com/Shadow-Howl-Sec/wolfeye.git
-cd wolfeye
-python -m venv .venv
-```
+From the repository root, create and activate a virtual environment.
 
-Windows PowerShell:
+**Windows PowerShell**
 
 ```powershell
+py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Linux/macOS:
+**Linux or macOS**
 
 ```bash
+python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Set a strong production `SECRET_KEY` and replace the default administrator
-password before exposing the service.
+The development configuration uses SQLite and seeds local demonstration
+accounts. The example credentials in `.env.example` are for local development
+only; replace them before exposing the service. Production mode does not create
+the schema or seed accounts.
 
-Production does not create schema or seed demonstration accounts. Apply
-database migrations with `flask --app "app:create_app('production')" db upgrade`,
-then create an administrator with:
+### Run the development services
+
+Start each process in its own terminal:
+
+```powershell
+python scripts/run.py backend
+python scripts/run.py worker
+python scripts/run.py scheduler
+```
+
+The web console is available at <http://127.0.0.1:5000/login>. The launcher
+defaults to the development app. `python scripts/run.py` without a service name
+starts the web service.
+
+The Flask CLI loads `.env` when launching the backend. The worker and scheduler
+are regular Python processes; make sure your shell or service manager supplies
+the same database URL and provider settings to all three processes.
+
+### Production deployment
+
+Production mode requires a PostgreSQL `DATABASE_URL` and a random
+`SECRET_KEY` of at least 32 characters. Configure secrets in the deployment
+platform rather than committing them to the repository. Production disables
+automatic schema creation and demo-user seeding.
+
+Apply migrations before starting the services:
+
+```bash
+flask --app "app:create_app('production')" db upgrade
+```
+
+Create the first account from an environment already configured for production:
 
 ```powershell
 $env:FLASK_ENV = "production"
 python -m scripts.create_user --username admin --role admin
 ```
 
-The command prompts for the password instead of exposing it in shell history.
+The account-creation command prompts for a password and requires at least 12
+characters; it does not accept a password as a command-line argument.
 
-### Run
+Run the web, worker, and scheduler as separate managed processes. The included
+`Procfile` defines `web`, `worker`, `scheduler`, and migration `release`
+commands. The production configuration requires the background services to be
+healthy. If more than one web worker is configured, use shared rate-limit
+storage; inline state and the default in-memory rate limiter are intended for a
+single web worker.
 
-Run the Flask web application:
+## Accounts and permissions
 
-```bash
-python scripts/run.py backend
-```
+Three roles are supported:
 
-Run the dedicated worker and scheduler separately:
+| Role | Access |
+|---|---|
+| `readonly` | Read application data |
+| `analyst` | Investigate indicators and alerts; use analyst-authorized actions |
+| `admin` | Administrative configuration, account, integration, and node actions |
 
-```bash
-python scripts/run.py worker
-python scripts/run.py scheduler
-```
+Development seeds a read-only demo account, an analyst account, and an admin
+account using the values in `.env.example` or the corresponding environment
+variables. Production seeds none; use `scripts.create_user` to create accounts.
+Do not use the development credentials in a deployed environment.
 
-The scheduler must run as one process, not once per Gunicorn worker. The
-database-backed queue persists scheduled tasks for the worker. The launcher
-uses the active Python interpreter and works on Windows, Linux, and macOS.
-
-### Health checks
-
-```bash
-curl http://127.0.0.1:5000/api/system/ping
-curl http://127.0.0.1:5000/api/system/health
-```
-
----
+Browser sessions use CSRF protection for state-changing requests. Browser API
+clients must send the token rendered on `/login` in the `X-CSRFToken` header.
+Registered data-plane nodes authenticate with `X-WolfEye-Node` and
+`X-WolfEye-Node-Token`; node tokens are displayed only when issued or rotated.
 
 ## Configuration
 
-Copy [.env.example](.env.example) to `.env`. The most important settings are:
+Copy `.env.example` to `.env` for local development. The example file documents
+all supported settings. Common options:
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `NODE_MODE` | `gateway`, `middleware`, or `host` | `gateway` |
-| `INLINE_ENABLED` | Enable inline WSGI enforcement | `false` |
-| `BLOCKING_ENABLED` | Permit automatic enforcement responses | `true` |
-| `DRY_RUN` | Record would-block decisions without rejecting | `false` |
-| `RATE_LIMIT_REQUESTS` | Requests allowed per source in the window | `100` |
-| `RATE_LIMIT_CONNECTIONS` | New connections allowed per source | `50` |
-| `RATE_WINDOW_SECONDS` | Sliding-window size | `10` |
-| `FLOW_MODEL_MODE` | `shadow` or `advisory` | `shadow` |
-| `FLOW_FEATURES_PARITY_VALIDATED` | Explicitly attest that live extractor parity has been validated | `false` |
-| `PROTECTED_NETWORKS` | Source networks excluded from automated blocking | empty |
+| `FLASK_ENV` | `development` or `production` app configuration | `development` |
+| `SECRET_KEY` | Flask session and CSRF signing key | Development placeholder |
+| `DATABASE_URL` | PostgreSQL connection in production; optional SQLite override in development | Local SQLite |
+| `WEB_WORKERS` | Number of web workers | `1` |
+| `RATELIMIT_STORAGE_URI` | Rate-limit storage; configure shared storage for multiple workers | `memory://` |
+| `CORS_ORIGINS` | Allowed cross-origin browser origins | Empty |
+| `NODE_MODE` | Inline mode: `gateway`, `middleware`, or `host` | `gateway` |
+| `INLINE_ENABLED` | Enable the inline decision layer | `false` |
+| `UPSTREAM_URLS` | Upstream targets for gateway mode | `http://127.0.0.1:5000` |
+| `BLOCKING_ENABLED` | Permit configured deterministic blocks | `true` |
+| `DRY_RUN` | Record would-block decisions without rejecting traffic | `false` |
+| `RATE_LIMIT_REQUESTS` | Request threshold per source and time window | `100` |
+| `RATE_LIMIT_CONNECTIONS` | Connection threshold per source and time window | `50` |
+| `RATE_WINDOW_SECONDS` | Sliding-window duration | `10` |
+| `OWN_NETWORKS` | Networks excluded from rate enforcement | Loopback and private ranges |
+| `PROTECTED_NETWORKS` | Additional source networks excluded from automated blocks | Empty |
+| `CONTROL_PLANE_URL` | Control-plane URL used by an inline node | Empty |
+| `NODE_TOKEN` | Registered node credential | Empty |
 | `CAPTURE_ENABLED` | Enable optional packet capture | `false` |
-| `CAPTURE_INTERFACE` | Capture interface name | empty |
-| `CAPTURE_FILTER` | Optional BPF capture filter | empty |
-| `OWN_NETWORKS` | Networks excluded from rate enforcement | RFC1918/loopback defaults |
-| `CONTROL_PLANE_URL` | Remote control-plane endpoint for nodes | empty |
-| `NODE_TOKEN` | Node authentication token | empty |
+| `CAPTURE_INTERFACE` | Interface to capture from | Empty |
+| `CAPTURE_FILTER` | Optional BPF capture filter | Empty |
+| `FLOW_MODEL_MODE` | `shadow` or `advisory` model handling | `shadow` |
+| `FLOW_FEATURES_PARITY_VALIDATED` | Operator attestation after feature-parity validation | `false` |
+| `INGESTION_INTERVAL_MINUTES` | Feed-ingestion scheduling interval | `60` |
+| `WORKER_POLL_SECONDS` | Worker idle polling interval | `1` |
+| `JOB_STALE_SECONDS` | Job-lock recovery threshold | `300` |
 
-Threat-intelligence integrations are optional. Configure only the providers
-required by the deployment:
+Threat-intelligence and sharing integrations are optional. Set only the
+credentials needed by the deployment: `VIRUSTOTAL_API_KEY`,
+`ABUSEIPDB_API_KEY`, `SHODAN_API_KEY`, `THREATFOX_API_KEY`, `MISP_URL`,
+`MISP_KEY`, `OPENCTI_URL`, and `OPENCTI_TOKEN`. Secrets are not returned by the
+API. Never commit `.env` or credential-bearing configuration.
 
-```ini
-VIRUSTOTAL_API_KEY=
-ABUSEIPDB_API_KEY=
-SHODAN_API_KEY=
-MISP_URL=
-MISP_KEY=
-OPENCTI_URL=
-OPENCTI_TOKEN=
-```
+When inline mode, `CONTROL_PLANE_URL`, and `NODE_TOKEN` are configured, the web
+app starts a policy polling thread. It validates policy checksums, applies
+snapshots, and reports acknowledgements or failures. Keep this in-process
+configuration to one web worker unless the node-sync design is moved to a
+dedicated shared process.
 
-Do not commit `.env` or any credential-bearing configuration.
+## Enforcement behavior
 
-Browser write requests require the CSRF token rendered on `/login` in the
-`X-CSRFToken` header. Machine-to-machine node requests use
-`X-WolfEye-Node` and `X-WolfEye-Node-Token` headers. Register nodes through
-the admin API; the returned token is shown only once.
+| Signal | Behavior |
+|---|---|
+| Active blocklist match | Block, unless dry-run or blocking is disabled |
+| Rate-limit violation | Apply the configured deterministic response |
+| Allowlist match | Exempt the matching indicator from enforcement |
+| Threat-intelligence match | Record evidence and send it for analyst review |
+| Advisory model result | Record evidence and send it for analyst review |
+| Shadow model result | Log the result; do not block |
+| No match | Allow |
 
-When `INLINE_ENABLED`, `CONTROL_PLANE_URL`, and `NODE_TOKEN` are configured,
-the web process starts a policy polling thread. It begins in fail-open mode,
-validates the policy checksum, atomically applies snapshots, and acknowledges
-the applied version. Production configuration permits one web worker for this
-in-process state and the default in-memory rate limiter.
+`DRY_RUN=true` records would-block outcomes without rejecting traffic.
+Protected networks are excluded from automated blocking. Review allowlist and
+blocklist entries, expiry, and node synchronization before enabling
+enforcement in a production path.
 
----
+## CNN-LSTM and packet capture
 
-## API overview
-
-| Method | Endpoint | Purpose |
-|---|---|---|
-| `POST` | `/api/auth/login` | Start a session |
-| `POST` | `/api/auth/logout` | End a session |
-| `GET` | `/api/auth/me` | Inspect the current user |
-| `GET` | `/api/system/health` | Database, scheduler, and data-plane status |
-| `GET` | `/api/system/audit` | Read recent security audit events (analyst/admin) |
-| `GET` | `/api/iocs` | Search and list indicators |
-| `GET` | `/api/alerts` | List alerts with filters and pagination |
-| `POST` | `/api/review/alerts/<id>` | Add an alert to expert review |
-| `GET` | `/api/review` | List review items |
-| `POST` | `/api/review/<id>/block` | Apply an expert block decision |
-| `POST` | `/api/review/<id>/clear` | Clear an item and optionally allow it |
-| `GET` | `/api/enforcement/lists` | Fetch blocklist and allowlist snapshots |
-| `POST` | `/api/enforcement/blocks` | Create a block entry |
-| `POST` | `/api/enforcement/allows` | Create an allow entry |
-| `GET` | `/api/enforcement/nodes` | View registered node sync status (analyst/admin) |
-| `POST` | `/api/enforcement/nodes` | Register a node and issue its one-time token (admin) |
-| `POST` | `/api/enforcement/policy/ack` | Acknowledge a checksummed snapshot (node token) |
-| `POST` | `/api/enforcement/policy/emergency-disable` | Disable deterministic enforcement (admin) |
-| `POST` | `/api/enforcement/policy/rollback/<version>` | Restore an earlier policy as a new version (admin) |
-| `POST` | `/api/integrations/misp/pull` | Queue MISP synchronization (admin) |
-| `POST` | `/api/integrations/opencti/pull` | Queue OpenCTI synchronization (admin) |
-| `GET` | `/api/integrations/sync-history` | View provider sync results (analyst/admin) |
-| `GET` | `/api/integrations/jobs/<id>` | Poll a queued integration job (admin) |
-| `POST` | `/api/detections/analyze` | Analyze one flow or a batch of flows |
-| `GET` | `/api/detections` | List recent packet detections |
-| `POST` | `/api/observations` | Ingest metadata-only host observations |
-
-Packet analysis accepts metadata such as source/destination IP, protocol, ports,
-packet count, byte count, duration, and TCP flags. Request bodies and packet
-payloads are intentionally outside the API contract.
-
-The Operations page surfaces worker/scheduler health, model and inference
-status, integration sync history, node policy synchronization, and recent audit
-events. Health, sync-history, and node status are read-only for analysts;
-administrative mutations remain role-protected.
-
----
-
-## Packet capture and flow ML
-
-The CNN-LSTM was trained on CICIDS2017. Its preprocessing uses the persisted
-`StandardScaler` and this exact ordered 52-feature schema (also recorded in
-[`preprocessing_info.json`](ml/outputs/preprocessing_info.json)):
+The existing CNN-LSTM was trained on CICIDS2017 and expects one ordered
+52-feature vector with an input shape of `(1, 52, 1)`. The schema is also stored
+in [`preprocessing_info.json`](ml/outputs/preprocessing_info.json):
 
 ```text
 01 Destination Port
@@ -438,158 +273,155 @@ The CNN-LSTM was trained on CICIDS2017. Its preprocessing uses the persisted
 52 Idle Min
 ```
 
-The model input shape is `(1, 52, 1)`. Feature names/order, numeric types,
-finite values, scaler width, and model input shape are checked; missing values
-are never replaced with zero. Artifact checksums, model version, inference
-outcome, confidence, and skip/failure reasons are persisted. Results are
-available from `GET /api/detections/inference`.
+Inference validates feature names, order, numeric and finite values, schema
+version, and model artifacts. Outcomes—including skips and failures—are stored
+with model-version metadata. Missing inputs are not silently replaced with
+zeros.
 
-The repository includes an experimental packet-metadata accumulator, but its
-flow-direction, active/idle, and dataset-extraction parity against CICIDS2017
-has **not** been validated. It is not automatically wired to a trusted live
-flow source. Consequently `FLOW_FEATURES_PARITY_VALIDATED=false` by default
-and live inference is persisted as skipped with an explicit reason. Do not
-enable inference until a separate dataset/flow parity evaluation validates
-each feature definition and unit. Model output remains advisory and cannot
-authorize blocking.
+**Live feature parity has not been validated.** The experimental packet
+accumulator has not been demonstrated to match CICIDS2017 extraction semantics
+for flow direction, active/idle periods, and units. Therefore,
+`FLOW_FEATURES_PARITY_VALIDATED=false` by default; live inference is skipped
+with an explicit reason until a separate dataset-based validation is completed.
+Model output remains advisory and cannot authorize a block.
 
-### Required permissions
+Packet capture is opt-in and requires appropriate OS permissions. For encrypted
+pass-through traffic, visibility is generally limited to network and flow
+metadata; URLs are available only where TLS is terminated. WolfEye does not
+persist packet payloads in the metadata-only capture path.
 
-Packet capture requires elevated access:
+## Web console and API
 
-- **Linux:** root or `CAP_NET_RAW`.
-- **Windows:** Administrator privileges and Npcap.
-- **macOS:** appropriate BPF access.
+Open `/login` after starting the web service. The console includes the
+dashboard, IOC inventory, alerts, packet detections, reports, threat map, and
+an Operations page for health, review, enforcement, model status, integrations,
+node sync, and recent audit history.
 
-### Visibility with encryption
+The API is session-authenticated unless an endpoint explicitly documents node
+authentication. Main endpoints:
 
-For encrypted pass-through traffic, WolfEye can generally observe only IP
-addresses, ports, SNI, and flow statistics. URLs and payloads are available only
-when the gateway or middleware terminates TLS itself.
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/api/auth/login` | Start a session |
+| `POST` | `/api/auth/logout` | End a session |
+| `GET` | `/api/auth/me` | Read the current user |
+| `GET` | `/api/system/ping` | Liveness probe |
+| `GET` | `/api/system/health` | Database, workers, scheduler, and model status |
+| `GET` | `/api/system/audit` | Read recent audit events |
+| `GET` | `/api/iocs` | Search and list indicators |
+| `GET` | `/api/iocs/<id>` | Read indicator details |
+| `GET` | `/api/iocs/<id>/audit` | Read indicator history |
+| `GET` | `/api/iocs/export` | Export indicators |
+| `GET` | `/api/alerts` | List alerts |
+| `GET` | `/api/alerts/<id>` | Read alert details |
+| `POST` | `/api/alerts/<id>/resolve` | Resolve an alert |
+| `GET` | `/api/review` | List expert-review items |
+| `POST` | `/api/review/<id>/block` | Apply an analyst block decision |
+| `POST` | `/api/review/<id>/clear` | Clear a review item |
+| `POST` | `/api/detections/analyze` | Analyze flow or packet metadata |
+| `GET` | `/api/detections` | List recent detections |
+| `GET` | `/api/detections/inference` | Read persisted inference outcomes |
+| `GET` | `/api/enforcement/lists` | Read the active policy snapshot |
+| `GET` | `/api/enforcement/nodes` | Read node synchronization status |
+| `POST` | `/api/enforcement/nodes` | Register a node (admin) |
+| `POST` | `/api/enforcement/blocks` | Add a blocklist entry |
+| `POST` | `/api/enforcement/allows` | Add an allowlist entry |
+| `POST` | `/api/enforcement/policy/ack` | Acknowledge a policy (node token) |
+| `POST` | `/api/enforcement/policy/failure` | Report a sync failure (node token) |
+| `POST` | `/api/enforcement/policy/emergency-disable` | Disable deterministic enforcement |
+| `POST` | `/api/enforcement/policy/rollback/<version>` | Create a rollback version |
+| `GET` | `/api/integrations/sync-history` | Read integration sync history |
+| `POST` | `/api/integrations/misp/pull` | Queue MISP synchronization (admin) |
+| `POST` | `/api/integrations/opencti/pull` | Queue OpenCTI synchronization (admin) |
+| `POST` | `/api/observations` | Submit metadata-only observations |
 
-### DDoS boundary
+Packet-analysis requests accept metadata such as addresses, ports, protocol,
+packet and byte counts, duration, and TCP flags. Packet payloads are outside the
+API contract. Read-only health, node, and sync-history endpoints are available
+to analysts; administrative mutations remain role-protected.
 
-A volumetric attack that saturates the network link cannot be stopped by software
-running behind that same saturated link. WolfEye addresses application-level
-floods, repeated-request abuse, and inline request decisions. Upstream network
-or provider-level DDoS protection is required for link saturation.
+## Database, migrations, and recovery
 
----
+Development defaults to SQLite. Production requires PostgreSQL and uses the
+`psycopg` driver. Schema changes are managed with Flask-Migrate/Alembic; do not
+rely on automatic table creation in production.
 
-## Security and privacy boundaries
-
-- Request and packet bodies are not persisted by the metadata-only paths.
-- Sensitive query parameters and headers are redacted by the event model.
-- ML output never creates an automatic block.
-- Allowlist and blocklist changes are authenticated and auditable.
-- The default model mode is `shadow`.
-- Local capture is opt-in and requires explicit OS privileges.
-- Production deployments should use HTTPS, a strong secret key, non-default
-  credentials, restricted database access, and a persistent rate-limit store.
-
-Review and validate `TRUSTED_PROXIES` before relying on forwarded client IP
-headers. An incorrect proxy trust configuration can cause rate limits and
-enforcement decisions to be applied to the wrong source address.
-
-## Database backups and recovery
-
-For PostgreSQL, configure `PGSERVICE` with the deployment's approved
-connection settings and credentials stored outside the repository. Schedule
-encrypted, access-controlled backups to storage separate from the database:
+For PostgreSQL backups, configure `PGSERVICE` with approved connection settings
+and credentials kept outside the repository. Store encrypted backups separately
+from the database and establish retention and recovery objectives:
 
 ```bash
 pg_dump --format=custom --no-owner --file=wolfeye.dump wolfeye
 ```
 
-Test recovery into a separate, isolated database before relying on a backup:
+Test restoration in an isolated database:
 
 ```bash
 createdb wolfeye_restore_test
 pg_restore --no-owner --dbname=wolfeye_restore_test wolfeye.dump
 ```
 
-Run `flask db upgrade` and the application health checks against the restored
-database, compare critical table counts, then remove the isolated test database
-after validation. Never use `--clean` against a live database as a routine
-restore step. Define backup frequency, retention, encryption, access control,
-and recovery objectives in the deployment runbook.
+Point `DATABASE_URL` at `wolfeye_restore_test`, then run
+`flask --app "app:create_app('production')" db upgrade` and the application
+health checks. Compare important record counts against the restored database.
+Do not use a destructive restore option against a live database as a routine
+recovery step. Backups and restore tests must be configured and run by the
+deployment operator; this repository does not schedule or store production
+backups.
 
----
+## Development and tests
 
-## Development
+Run the full unittest suite:
 
-Run the focused test suite:
-
-```bash
-python -m unittest tests.test_core tests.test_packet_analysis tests.test_inline -v
+```powershell
+py -3 -m unittest discover -s tests -v
 ```
 
-Run the full test suite when `pytest` is installed:
+Compile the Python sources:
 
-```bash
-python -m pytest tests/ -v
+```powershell
+py -3 -m compileall -q app core ml scripts tests
 ```
 
-Before opening a pull request:
+For a new or legacy database, disable automatic schema creation before running
+Alembic so the migration path—not `db.create_all()`—owns the schema:
 
-1. Run the tests.
-2. Compile the Python packages:
+```powershell
+$env:AUTO_CREATE_SCHEMA = "false"
+flask --app "app:create_app('development')" db upgrade
+flask --app "app:create_app('development')" db check
+```
 
-   ```bash
-   python -m compileall -q core app tests
-   ```
+Keep test and validation databases separate from any local development database.
+The test configuration uses in-memory SQLite.
 
-3. Verify the configured deployment mode and model mode.
-4. Confirm no secrets or local databases are included in the change.
-5. Test both analyst decisions and automatic rate-limit behavior.
+## Troubleshooting
 
----
+- **Production app refuses to start:** check that `SECRET_KEY` is a random
+  value of at least 32 characters and `DATABASE_URL` points to PostgreSQL.
+- **Database tables are missing:** run `flask db upgrade` with the correct app
+  configuration and environment variables before starting production services.
+- **Jobs remain pending:** verify that the worker is running and using the same
+  database as the web and scheduler processes.
+- **Node sync is stale:** check the node name/token, control-plane URL, policy
+  version, and `/api/system/health` output.
+- **Capture cannot start:** verify interface names and OS capture permissions;
+  leave capture disabled if its privilege requirements are not understood.
+- **Inference is skipped:** inspect `/api/detections/inference`; parity is
+  intentionally disabled until the live feature pipeline is validated.
 
 ## Project layout
 
 ```text
 app/
-  models/                 SQLAlchemy persistence models
-  routes/                 Flask API and browser routes
-  services/               ingestion, enrichment, alerting, capture, and inline services
-  templates/              dashboard and operations UI
-  static/                 JavaScript and CSS assets
-core/
-  events.py               validated, redacted telemetry events
-  inline.py               shared inline decision policy
-  lists.py                atomic enforcement-list matcher
-  rate.py                 sliding-window rate engine
-ml/cnn_lstm/
-  saved_model/            CNN-LSTM artifact
-  predict.py              production inference adapter
-  preprocess.py           CICIDS2017 feature preprocessing
-tests/                    unit and behavior tests
-scripts/run.py            cross-platform local launcher
+  models/        SQLAlchemy persistence models
+  routes/        Flask API and browser routes
+  services/      jobs, policy, inference, ingestion, enrichment, capture
+  templates/     Jinja2 web console
+  static/        JavaScript and CSS
+core/            shared event, list, rate, and inline-policy logic
+ml/cnn_lstm/     model code and inference adapter
+migrations/      Alembic migration history
+scripts/         web launcher, worker, scheduler, and account creation
+tests/           unittest coverage
 ```
-
----
-
-## Production guidance
-
-For a company deployment:
-
-1. Place the control plane behind HTTPS and an authenticated network boundary.
-2. Run the data plane close to the protected application.
-3. Keep `FLOW_MODEL_MODE=shadow` until locally captured benign traffic has been
-   evaluated.
-4. Configure a persistent database and rate-limit storage.
-5. Define safe networks, health sources, and control-plane addresses carefully.
-6. Establish an analyst on-call process for the review queue.
-7. Use upstream DDoS protection for volumetric network attacks.
-8. Monitor `/api/system/health`, scheduler errors, list version drift, and
-   model evaluation results.
-
-For personal use, begin with host mode, keep capture disabled until permissions
-are understood, and use `DRY_RUN=true` to validate enforcement behavior before
-rejecting traffic.
-
----
-
-## License
-
-WolfEye is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
