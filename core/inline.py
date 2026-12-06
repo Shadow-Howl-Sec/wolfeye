@@ -116,25 +116,30 @@ class InlinePolicy:
             allowlisted=allowlisted,
         )
 
-        blocked = not protected and self.lists.is_blocked(request.source_ip)
+        blocked = not allowlisted and not protected and self.lists.is_blocked(request.source_ip)
         for value, kind in ((request.host, "domain"), (request.url, "url_prefix")):
-            if value and self.lists.is_blocked(value, kind=kind):
+            if not allowlisted and value and self.lists.is_blocked(value, kind=kind):
                 blocked = True
-        if blocked and self.blocking_enabled:
-            if self.dry_run:
+        if blocked:
+            if not self.blocking_enabled:
+                pass
+            elif self.dry_run:
                 return InlineResult(
                     InlineDecision.DRY_RUN_BLOCKED,
                     "source is on the blocklist (dry run)",
                     rate,
                 )
-            return InlineResult(
-                InlineDecision.BLOCKED,
-                "source is on the blocklist",
-                rate,
-            )
+            else:
+                return InlineResult(
+                    InlineDecision.BLOCKED,
+                    "source is on the blocklist",
+                    rate,
+                )
 
         if rate.exceeded:
-            if self.blocking_enabled and not self.dry_run:
+            if not self.blocking_enabled:
+                decision = InlineDecision.ALLOWED
+            elif not self.dry_run:
                 decision = InlineDecision.BLOCKED
             else:
                 decision = InlineDecision.DRY_RUN_BLOCKED

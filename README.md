@@ -212,6 +212,20 @@ Protected networks are excluded from automated blocking. Review allowlist and
 blocklist entries, expiry, and node synchronization before enabling
 enforcement in a production path.
 
+### Enforcement truth table
+
+| Signal or state | Decision | Traffic | Event/review behavior |
+|---|---|---|---|
+| Active allowlist match | Allow; allowlist takes precedence over matching blocklist entries | Pass | No block event or review from the allowlist match |
+| Active blocklist match | Block, or `dry_run_blocked` in dry-run mode | Reject unless dry-run or blocking is disabled | The result is exposed as `dry_run_blocked` for dry-run traffic |
+| Rate limit exceeded | Block, or `dry_run_blocked` in dry-run mode | Reject unless dry-run or blocking is disabled | Rate counters update locally |
+| Protected network | Exclude from blocklist and rate enforcement | Pass | No automated block |
+| `BLOCKING_ENABLED=false` | Allow deterministic block and rate signals | Pass | No block; threat and advisory signals still follow review behavior |
+| Threat intelligence match | Review | Pass | Evidence and analyst review only |
+| Shadow model result | Allowed/logged | Pass | No review and no block |
+| Advisory model result | Review | Pass | Evidence and analyst review only |
+| No signal | Allow | Pass | No block |
+
 ## CNN-LSTM and packet capture
 
 The existing CNN-LSTM was trained on CICIDS2017 and expects one ordered

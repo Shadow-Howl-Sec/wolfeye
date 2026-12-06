@@ -125,6 +125,41 @@ class InlinePolicyTests(unittest.TestCase):
         self.assertEqual(blocked.decision, InlineDecision.BLOCKED)
         self.assertEqual(trusted.decision, InlineDecision.ALLOWED)
 
+    def test_allowlist_overrides_explicit_blocklist_match(self):
+        lists = EnforcementLists()
+        lists.replace(
+            allowlist=[ListEntry("ip", "203.0.113.8")],
+            blocklist=[ListEntry("ip", "203.0.113.8")],
+            version=1,
+        )
+        policy = InlinePolicy(lists=lists, rate_engine=RateEngine())
+
+        result = policy.evaluate(InlineRequest(source_ip="203.0.113.8"))
+
+        self.assertEqual(result.decision, InlineDecision.ALLOWED)
+        self.assertTrue(result.allowed)
+        self.assertFalse(result.automatically_blocked)
+
+    def test_blocking_disabled_allows_explicit_and_rate_blocks(self):
+        lists = EnforcementLists()
+        lists.replace(
+            allowlist=[],
+            blocklist=[ListEntry("ip", "203.0.113.8")],
+            version=1,
+        )
+        policy = InlinePolicy(
+            lists=lists,
+            rate_engine=RateEngine(requests_limit=1, own_networks=()),
+            blocking_enabled=False,
+        )
+        request = InlineRequest(source_ip="203.0.113.8")
+
+        first = policy.evaluate(request)
+        second = policy.evaluate(request)
+
+        self.assertEqual(first.decision, InlineDecision.ALLOWED)
+        self.assertEqual(second.decision, InlineDecision.ALLOWED)
+
 
 if __name__ == "__main__":
     unittest.main()
