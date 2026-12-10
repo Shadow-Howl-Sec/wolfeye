@@ -28,7 +28,7 @@ load_dotenv()
 
 from app import create_app, db
 from app.models.ioc import IOC, IOCType, IOCStatus
-from app.models.enrichment import Enrichment
+from app.models.enrichment_model import Enrichment
 from app.models.alert import Alert, AlertSeverity, AlertStatus
 from app.models.audit_log import AuditLog, AuditAction
 

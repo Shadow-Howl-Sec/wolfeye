@@ -11,10 +11,14 @@ from sqlalchemy import select
 
 from app import db
 from app.models.allow_entry import AllowEntry
+from app.models.alert import Alert, AlertStatus
+from app.models.audit_log import AuditAction, AuditLog
 from app.models.block_entry import BlockEntry
 from app.models.config_setting import ConfigSetting
 from app.models.node import Node
+from app.models.review_item import ReviewItem
 from app.models.runtime import NodePolicyStatus, PolicyVersion
+from app.services.audit_events import add_audit_event
 
 
 def _emergency_disabled() -> bool:
@@ -85,6 +89,54 @@ def create_policy_snapshot(
         status.sync_status = "pending"
         status.last_error = None
     return policy
+
+
+def apply_review_block(
+    item: ReviewItem,
+    *,
+    kind: str,
+    reason: str,
+    expires_at: datetime | None,
+    actor: str,
+) -> tuple[BlockEntry, PolicyVersion]:
+    """Apply a review block and persist its policy and audit records atomically."""
+    entry = BlockEntry(
+        kind=kind,
+        value=item.subject,
+        reason=reason,
+        source="expert",
+        created_by=actor,
+        expires_at=expires_at,
+        active=True,
+        related_alert_id=item.alert_id,
+    )
+    db.session.add(entry)
+    item.status = "blocked"
+    item.decided_by = actor
+    item.decided_at = datetime.now(timezone.utc)
+    item.decision_note = reason
+    Alert.query.filter_by(id=item.alert_id).update(
+        {"status": AlertStatus.INVESTIGATING}
+    )
+    db.session.add(
+        AuditLog(
+            ioc_id=item.alert.ioc_id,
+            action=AuditAction.BLOCK_CREATED,
+            performed_by=actor,
+            actor_type="user",
+            detail=f"Review item {item.id} blocked: {reason}",
+        )
+    )
+    db.session.flush()
+    policy = create_policy_snapshot(actor)
+    add_audit_event(
+        "review.blocked",
+        "review_item",
+        item.id,
+        after={"status": item.status, "policy_version": policy.version_number},
+    )
+    db.session.commit()
+    return entry, policy
 
 
 def latest_policy() -> PolicyVersion | None:

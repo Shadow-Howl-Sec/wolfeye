@@ -160,6 +160,9 @@ def queue_or_skip_flow_inference(
     elif not current_app.config.get("FLOW_FEATURES_PARITY_VALIDATED", False):
         result.inference_status = "skipped"
         result.skip_reason = "live CICIDS2017 feature parity has not been validated"
+    elif current_app.config.get("FLOW_MODEL_MODE", "shadow") not in {"shadow", "advisory"}:
+        result.inference_status = "skipped"
+        result.skip_reason = "flow model mode must be shadow or advisory"
     else:
         _, reason = validate_feature_payload(feature_payload)
         if reason:
@@ -175,8 +178,6 @@ def queue_or_skip_flow_inference(
 
 
 def process_flow_inference(app: Any, flow_record_id: int, inference_result_id: int) -> dict[str, Any]:
-    from ml.cnn_lstm.predict import IntrusionPredictor
-
     with app.app_context():
         flow = db.session.get(FlowRecord, flow_record_id)
         result = db.session.get(InferenceResult, inference_result_id)
@@ -199,6 +200,11 @@ def process_flow_inference(app: Any, flow_record_id: int, inference_result_id: i
             result.skip_reason = "live CICIDS2017 feature parity has not been validated"
             db.session.commit()
             return {"status": result.inference_status, "reason": result.skip_reason}
+        if app.config.get("FLOW_MODEL_MODE", "shadow") not in {"shadow", "advisory"}:
+            result.inference_status = "skipped"
+            result.skip_reason = "flow model mode must be shadow or advisory"
+            db.session.commit()
+            return {"status": result.inference_status, "reason": result.skip_reason}
 
         model = db.session.get(ModelRegistry, result.model_registry_id)
         if model is None or model.status != "active":
@@ -208,6 +214,8 @@ def process_flow_inference(app: Any, flow_record_id: int, inference_result_id: i
             return {"status": result.inference_status, "reason": result.skip_reason}
         started = time.perf_counter()
         try:
+            from ml.cnn_lstm.inference_model import IntrusionPredictor
+
             predictor = IntrusionPredictor()
             if (
                 predictor.model_checksum != model.artifact_checksum

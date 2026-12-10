@@ -13,13 +13,12 @@ from flask import Blueprint, jsonify, request, session
 
 from app import db
 from app.models.allow_entry import AllowEntry
-from app.models.alert import Alert, AlertStatus
+from app.models.alert import Alert
 from app.models.audit_log import AuditAction, AuditLog
-from app.models.block_entry import BlockEntry
 from app.models.review_item import ReviewItem
 from app.routes.auth import analyst_required, login_required
 from app.services.audit_events import add_audit_event
-from app.services.policy import create_policy_snapshot
+from app.services.policy import apply_review_block, create_policy_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +125,6 @@ def block_review_item(review_id: int):
     ttl_seconds = data.get("ttl")
     reason = str(data.get("reason") or "review decision").strip() or "review decision"
 
-    kind = _parse_subject_kind(item.subject)
     expires_at = None
     if ttl_seconds is not None:
         try:
@@ -134,49 +132,22 @@ def block_review_item(review_id: int):
         except (TypeError, ValueError):
             return jsonify({"error": "ttl must be an integer number of seconds"}), 400
         if ttl_seconds > 0:
-            expires_at = datetime.now(timezone.utc)
-            expires_at = expires_at.replace(microsecond=0)
             from datetime import timedelta
             expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
 
-    entry = BlockEntry(
-        kind=kind,
-        value=item.subject,
+    entry, policy = apply_review_block(
+        item,
+        kind=_parse_subject_kind(item.subject),
         reason=reason,
-        source="expert",
-        created_by=session.get("username", "analyst"),
         expires_at=expires_at,
-        active=True,
-        related_alert_id=item.alert_id,
+        actor=session.get("username", "analyst"),
     )
-    db.session.add(entry)
-
-    item.status = "blocked"
-    item.decided_by = session.get("username", "analyst")
-    item.decided_at = datetime.now(timezone.utc)
-    item.decision_note = reason
-
-    Alert.query.filter_by(id=item.alert_id).update({"status": AlertStatus.INVESTIGATING})
-
-    audit = AuditLog(
-        ioc_id=item.alert.ioc_id,
-        action=AuditAction.BLOCK_CREATED,
-        performed_by=item.decided_by,
-        actor_type="user",
-        detail=f"Review item {review_id} blocked: {reason}",
-    )
-    db.session.add(audit)
-    db.session.flush()
-    policy = create_policy_snapshot(session.get("username", "analyst"))
-    add_audit_event(
-        "review.blocked",
-        "review_item",
-        item.id,
-        after={"status": item.status, "policy_version": policy.version_number},
-    )
-    db.session.commit()
-
-    return jsonify({"message": "Review item blocked", "entry": entry.to_dict(), "item": item.to_dict()}), 200
+    return jsonify({
+        "message": "Review item blocked",
+        "entry": entry.to_dict(),
+        "item": item.to_dict(),
+        "policy_version": policy.version_number,
+    }), 200
 
 
 @review_bp.route("/<int:review_id>/clear", methods=["POST"])

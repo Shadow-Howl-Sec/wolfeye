@@ -20,7 +20,7 @@ from flask import Blueprint, jsonify, request, Response, session
 
 from app import db, limiter
 from app.models.ioc import IOC, IOCType, IOCStatus
-from app.models.enrichment import Enrichment
+from app.models.enrichment_model import Enrichment
 from app.routes.auth import analyst_required, login_required
 from app.services.playbooks import (
     mark_investigated,

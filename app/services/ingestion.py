@@ -28,7 +28,12 @@ from sqlalchemy.exc import IntegrityError
 from app import db
 from app.models.ioc import IOC, IOCType
 from app.models.audit_log import AuditLog, AuditAction
-from app.models.runtime import IntegrationSync
+from app.services.provider_client import (
+    begin_provider_sync,
+    fail_provider_sync,
+    finish_provider_sync,
+    provider_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +131,8 @@ def fetch_urlhaus(limit: int = 100) -> list[dict[str, Any]]:
     """
     logger.info("Fetching URLhaus recent URLs (limit=%d)", limit)
     try:
-        resp = requests.post(
+        resp = provider_client.post(
+            "urlhaus",
             URLHAUS_RECENT_URL,
             data={"limit": limit},
             timeout=REQUEST_TIMEOUT,
@@ -179,7 +185,8 @@ def fetch_threatfox(days: int = 1, api_key: str = "") -> list[dict[str, Any]]:
     headers = {"Auth-Key": api_key} if api_key else {}
 
     try:
-        resp = requests.post(
+        resp = provider_client.post(
+            "threatfox",
             THREATFOX_API_URL,
             json=payload,
             headers=headers,
@@ -242,7 +249,8 @@ def fetch_threatfox(days: int = 1, api_key: str = "") -> list[dict[str, Any]]:
 def fetch_malwarebazaar(limit: int = 100) -> list[dict[str, Any]]:
     """Fetch recent malware SHA-256 indicators from MalwareBazaar."""
     try:
-        resp = requests.post(
+        resp = provider_client.post(
+            "malwarebazaar",
             MALWAREBAZAAR_API_URL,
             data={"query": "get_recent", "selector": "time"},
             timeout=REQUEST_TIMEOUT,
@@ -278,7 +286,9 @@ def fetch_malwarebazaar(limit: int = 100) -> list[dict[str, Any]]:
 def fetch_feodo_tracker(limit: int = 200) -> list[dict[str, Any]]:
     """Fetch active botnet C2 IPs from Feodo Tracker's public blocklist."""
     try:
-        resp = requests.get(FEODO_IP_BLOCKLIST_URL, timeout=REQUEST_TIMEOUT)
+        resp = provider_client.get(
+            "feodo_tracker", FEODO_IP_BLOCKLIST_URL, timeout=REQUEST_TIMEOUT
+        )
         resp.raise_for_status()
     except requests.RequestException as exc:
         logger.error("Feodo Tracker fetch failed (%s)", type(exc).__name__)
@@ -379,38 +389,24 @@ def run_ingestion(app) -> dict[str, Any]:
         summary: dict[str, Any] = {"total_fetched": 0, "inserted": 0, "duplicates": 0}
         failures = []
         for provider, fetch in providers:
-            sync = IntegrationSync(
-                provider=provider,
-                sync_type="feed_ingestion",
-                status="running",
-            )
-            db.session.add(sync)
-            db.session.commit()
+            sync = begin_provider_sync(provider, "feed_ingestion")
             try:
                 entries = fetch()
                 inserted, duplicates = ingest_iocs(entries)
             except Exception as exc:
-                db.session.rollback()
-                sync = db.session.get(IntegrationSync, sync.id)
-                if sync is None:
-                    raise
-                sync.status = "failed"
-                sync.completed_at = datetime.now(timezone.utc)
-                sync.error_summary = f"{provider} sync failed ({type(exc).__name__})"
-                db.session.commit()
-                logger.error("%s sync failed (%s)", provider, type(exc).__name__)
+                fail_provider_sync(sync, exc)
                 failures.append(provider)
                 continue
-            sync.status = "succeeded"
-            sync.completed_at = datetime.now(timezone.utc)
-            sync.records_processed = len(entries)
-            sync.records_created = inserted
-            sync.records_updated = 0
+            finish_provider_sync(
+                sync,
+                status="succeeded",
+                processed=len(entries),
+                created=inserted,
+            )
             summary[f"{provider}_fetched"] = len(entries)
             summary["total_fetched"] += len(entries)
             summary["inserted"] += inserted
             summary["duplicates"] += duplicates
-            db.session.commit()
         if failures:
             raise FeedSyncError(f"feed synchronization failed for: {', '.join(failures)}")
         logger.info("Ingestion summary: %s", summary)

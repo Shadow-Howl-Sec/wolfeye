@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 from app import create_app, db
 from app.services.node_sync import sync_policy_once
-from app.services.inline import refresh_lists
+from app.services.inline_middleware import refresh_lists
 from core.lists import EnforcementLists
 
 

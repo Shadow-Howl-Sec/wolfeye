@@ -3,10 +3,10 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from app import create_app, db
-from app.models.enrichment import Enrichment
+from app.models.enrichment_model import Enrichment
 from app.models.ioc import IOC
 from app.models.runtime import IntegrationSync
-from app.services.enrichment import (
+from app.services.enrichment_service import (
     ProviderEnrichmentError,
     enrich_ioc,
     run_enrichment,
@@ -42,12 +42,12 @@ class EnrichmentTests(unittest.TestCase):
 
             with (
                 patch(
-                    "app.services.enrichment._enrich_virustotal",
+                    "app.services.enrichment_service._enrich_virustotal",
                     side_effect=ProviderEnrichmentError("unavailable"),
                 ),
-                patch("app.services.enrichment._enrich_abuseipdb", return_value=None),
+                patch("app.services.enrichment_service._enrich_abuseipdb", return_value=None),
                 patch(
-                    "app.services.enrichment._enrich_shodan",
+                    "app.services.enrichment_service._enrich_shodan",
                     return_value={"shodan_ports": "[443]", "shodan_org": "Example"},
                 ),
             ):
@@ -71,15 +71,15 @@ class EnrichmentTests(unittest.TestCase):
 
         with (
             patch(
-                "app.services.enrichment._enrich_virustotal",
+                "app.services.enrichment_service._enrich_virustotal",
                 side_effect=ProviderEnrichmentError("unavailable"),
             ),
             patch(
-                "app.services.enrichment._enrich_abuseipdb",
+                "app.services.enrichment_service._enrich_abuseipdb",
                 side_effect=ProviderEnrichmentError("unavailable"),
             ),
             patch(
-                "app.services.enrichment._enrich_shodan",
+                "app.services.enrichment_service._enrich_shodan",
                 side_effect=ProviderEnrichmentError("unavailable"),
             ),
         ):

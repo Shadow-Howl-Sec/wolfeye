@@ -37,7 +37,7 @@ class LiveFlowModel:
             }
         try:
             if self._predictor is None:
-                from ml.cnn_lstm.predict import IntrusionPredictor
+                from ml.cnn_lstm.inference_model import IntrusionPredictor
 
                 self._predictor = IntrusionPredictor()
             result = self._predictor.predict_sample(features)

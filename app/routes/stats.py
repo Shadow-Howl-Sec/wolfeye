@@ -23,7 +23,7 @@ from sqlalchemy import func
 from app import db
 from app.models.ioc import IOC
 from app.models.alert import Alert, AlertSeverity
-from app.models.enrichment import Enrichment
+from app.models.enrichment_model import Enrichment
 from app.routes.auth import login_required
 
 logger = logging.getLogger(__name__)

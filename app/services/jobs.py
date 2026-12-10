@@ -326,10 +326,10 @@ def _dispatch_job(app, job: BackgroundJob) -> Any:
         from app.services.ingestion import run_ingestion
         return run_ingestion(app)
     if job.job_type == "enrichment":
-        from app.services.enrichment import run_enrichment
+        from app.services.enrichment_service import run_enrichment
         return run_enrichment(app)
     if job.job_type == "scoring":
-        from app.ml.predict import score_pending_iocs
+        from app.ml.ioc_scoring import score_pending_iocs
         from app.services.alerting import run_alerting
         return {
             "scoring": score_pending_iocs(app),

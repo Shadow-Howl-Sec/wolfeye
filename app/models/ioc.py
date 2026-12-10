@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from app import db
 
 if TYPE_CHECKING:
-    from app.models.enrichment import Enrichment
+    from app.models.enrichment_model import Enrichment
     from app.models.alert import Alert
     from app.models.audit_log import AuditLog
 

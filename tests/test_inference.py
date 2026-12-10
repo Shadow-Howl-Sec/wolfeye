@@ -50,6 +50,8 @@ class InferenceTests(unittest.TestCase):
     def test_unvalidated_live_features_are_persisted_as_skipped(self):
         with self.app.app_context():
             descriptor = _artifact_descriptor()
+            if descriptor is None:
+                self.skipTest("model artifacts are not installed")
             flow = FlowRecord(
                 flow_id="test-flow",
                 features="{}",
@@ -72,6 +74,38 @@ class InferenceTests(unittest.TestCase):
             )
             self.assertEqual(InferenceResult.query.count(), 1)
             self.assertEqual(BackgroundJob.query.filter_by(job_type="flow_inference").count(), 0)
+
+    def test_inference_requires_shadow_or_advisory_mode(self):
+        with self.app.app_context():
+            descriptor = _artifact_descriptor()
+            if descriptor is None:
+                self.skipTest("model artifacts are not installed")
+            flow = FlowRecord(
+                flow_id="invalid-mode-flow",
+                features="{}",
+                protocol="tcp",
+            )
+            db.session.add(flow)
+            db.session.flush()
+            self.app.config["FLOW_FEATURES_PARITY_VALIDATED"] = True
+            self.app.config["FLOW_MODEL_MODE"] = "disabled"
+            payload = {
+                "schema_version": descriptor["feature_schema_version"],
+                "feature_names": descriptor["feature_names"],
+                "values": {name: 0.0 for name in descriptor["feature_names"]},
+            }
+
+            result = queue_or_skip_flow_inference(flow, payload)
+
+            self.assertEqual(result.inference_status, "skipped")
+            self.assertEqual(
+                result.skip_reason,
+                "flow model mode must be shadow or advisory",
+            )
+            self.assertEqual(
+                BackgroundJob.query.filter_by(job_type="flow_inference").count(),
+                0,
+            )
 
     def test_validated_flow_job_persists_advisory_prediction(self):
         descriptor = _artifact_descriptor()
@@ -110,7 +144,7 @@ class InferenceTests(unittest.TestCase):
                 },
             },
         )
-        with patch("ml.cnn_lstm.predict.IntrusionPredictor", predictor):
+        with patch("ml.cnn_lstm.inference_model.IntrusionPredictor", predictor):
             output = process_flow_inference(self.app, flow_id, result_id)
 
         self.assertEqual(output["status"], "succeeded")

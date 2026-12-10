@@ -10,7 +10,7 @@ from urllib.parse import urljoin
 
 import requests
 
-from app.services.inline import refresh_lists
+from app.services.inline_middleware import refresh_lists
 from core.lists import EnforcementLists
 
 logger = logging.getLogger(__name__)

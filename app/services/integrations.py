@@ -8,43 +8,36 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
-from typing import Callable
-from typing import Any
+from typing import Any, Callable
 
 from app import db
 from app.models.audit_log import AuditAction, AuditLog
 from app.models.intel_context import IntelContext
 from app.models.ioc import IOC, IOCType
-from app.models.runtime import IntegrationSync
 from app.services.ingestion import ingest_iocs
+from app.services.provider_client import (
+    begin_provider_sync,
+    fail_provider_sync,
+    finish_provider_sync,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _track_sync(provider: str, sync_type: str, operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    sync = IntegrationSync(provider=provider, sync_type=sync_type, status="running")
-    db.session.add(sync)
-    db.session.commit()
+    sync = begin_provider_sync(provider, sync_type)
     try:
         result = operation()
     except Exception as exc:
-        db.session.rollback()
-        sync = db.session.get(IntegrationSync, sync.id)
-        if sync is None:
-            raise
-        sync.status = "failed"
-        sync.completed_at = datetime.now(timezone.utc)
-        sync.error_summary = f"{provider} {sync_type} failed ({type(exc).__name__})"
-        db.session.commit()
-        logger.error("%s %s failed (%s)", provider, sync_type, type(exc).__name__)
+        fail_provider_sync(sync, exc)
         raise
-    sync.status = result.get("status", "succeeded")
-    sync.completed_at = datetime.now(timezone.utc)
-    sync.records_processed = int(result.get("fetched", 0))
-    sync.records_created = int(result.get("inserted", 0))
-    sync.records_updated = int(result.get("updated", 0))
-    db.session.commit()
+    finish_provider_sync(
+        sync,
+        status=result.get("status", "succeeded"),
+        processed=int(result.get("fetched", 0)),
+        created=int(result.get("inserted", 0)),
+        updated=int(result.get("updated", 0)),
+    )
     return result
 
 

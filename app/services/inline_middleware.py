@@ -12,7 +12,7 @@ from typing import Any
 
 from werkzeug.wrappers import Request, Response
 
-from core.inline import InlinePolicy, InlineRequest, InlineResult
+from core.inline_policy import InlinePolicy, InlineRequest, InlineResult
 from core.lists import EnforcementLists, ListEntry
 from core.rate import RateEngine
 

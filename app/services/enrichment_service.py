@@ -26,9 +26,15 @@ import requests
 
 from app import db
 from app.models.ioc import IOC, IOCType
-from app.models.enrichment import Enrichment
+from app.models.enrichment_model import Enrichment
 from app.models.audit_log import AuditLog, AuditAction
 from app.models.runtime import IntegrationSync
+from app.services.provider_client import (
+    begin_provider_sync,
+    fail_provider_sync,
+    finish_provider_sync,
+    provider_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +71,9 @@ def _enrich_virustotal(value: str, ioc_type: str, api_key: str) -> dict[str, Any
         else:
             return None
 
-        resp = requests.get(endpoint, headers=headers, timeout=REQUEST_TIMEOUT)
+        resp = provider_client.get(
+            "virustotal", endpoint, headers=headers, timeout=REQUEST_TIMEOUT
+        )
         resp.raise_for_status()
         data = resp.json()
         if not isinstance(data, dict):
@@ -109,7 +117,8 @@ def _enrich_abuseipdb(value: str, ioc_type: str, api_key: str) -> dict[str, Any]
         return None
 
     try:
-        resp = requests.get(
+        resp = provider_client.get(
+            "abuseipdb",
             "https://api.abuseipdb.com/api/v2/check",
             headers={"Key": api_key, "Accept": "application/json"},
             params={"ipAddress": value, "maxAgeInDays": 90, "verbose": True},
@@ -148,7 +157,8 @@ def _enrich_shodan(value: str, ioc_type: str, api_key: str) -> dict[str, Any] | 
         return None
 
     try:
-        resp = requests.get(
+        resp = provider_client.get(
+            "shodan",
             f"https://api.shodan.io/shodan/host/{value}",
             params={"key": api_key},
             timeout=REQUEST_TIMEOUT,
@@ -310,33 +320,22 @@ def run_enrichment(app, batch_size: int = 50) -> dict[str, int]:
         }
         sync_records: dict[str, IntegrationSync] = {}
         for provider in provider_counts:
-            sync = IntegrationSync()
-            sync.provider = provider
-            sync.sync_type = "enrichment"
-            sync.status = "running"
-            sync_records[provider] = sync
-        db.session.add_all(sync_records.values())
-        db.session.commit()
+            sync_records[provider] = begin_provider_sync(provider, "enrichment")
 
         enriched = 0
         skipped = 0
         for ioc in iocs:
             try:
                 result = enrich_ioc(ioc, config, provider_counts)
-            except Exception:
-                db.session.rollback()
+            except Exception as exc:
                 for sync in sync_records.values():
-                    sync.status = "failed"
-                    sync.completed_at = datetime.now(timezone.utc)
-                    sync.error_summary = "Enrichment worker failed before completing the batch"
-                db.session.commit()
+                    fail_provider_sync(sync, exc)
                 raise
             if result:
                 enriched += 1
             else:
                 skipped += 1
 
-        now = datetime.now(timezone.utc)
         total_failures = 0
         total_successes = 0
         for provider, sync in sync_records.items():
@@ -345,18 +344,19 @@ def run_enrichment(app, batch_size: int = 50) -> dict[str, int]:
             successes = counts["succeeded"]
             total_failures += failures
             total_successes += successes
-            sync.status = (
+            status = (
                 "failed" if failures and not successes
                 else "partial" if failures
                 else "succeeded" if successes
                 else "skipped"
             )
-            sync.completed_at = now
-            sync.records_processed = sum(counts.values())
-            sync.records_updated = successes
-            if failures:
-                sync.error_summary = f"{failures} provider requests failed"
-        db.session.commit()
+            finish_provider_sync(
+                sync,
+                status=status,
+                processed=sum(counts.values()),
+                updated=successes,
+                error=f"{failures} provider requests failed" if failures else None,
+            )
 
         summary = {"iocs_processed": len(iocs), "enriched": enriched, "skipped": skipped}
         logger.info("Enrichment run: %s", summary)

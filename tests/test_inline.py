@@ -1,6 +1,6 @@
 import unittest
 
-from core.inline import InlineDecision, InlinePolicy, InlineRequest
+from core.inline_policy import InlineDecision, InlinePolicy, InlineRequest
 from core.lists import EnforcementLists, ListEntry
 from core.rate import RateEngine
 

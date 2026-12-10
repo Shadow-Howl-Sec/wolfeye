@@ -52,6 +52,7 @@ def create_app(config_name: str | None = None) -> Flask:
     env = config_name or os.getenv("FLASK_ENV", "development")
     cfg = config_map.get(env, config_map["development"])
     app.config.from_object(cfg)
+    _validate_runtime_config(app)
     if env == "production":
         _validate_production_config(app)
 
@@ -114,17 +115,48 @@ def create_app(config_name: str | None = None) -> Flask:
             _seed_default_users(app)
 
     if app.config.get("INLINE_ENABLED") and not app.config.get("TESTING"):
-        from app.services.inline import FlaskInlineMiddleware, build_policy
-        from app.services.node_sync import start_policy_sync
+        from core.lists import EnforcementLists
 
-        policy = build_policy(app.config)
+        from app.services.inline_middleware import (
+            FlaskInlineMiddleware,
+            build_policy,
+            refresh_lists,
+        )
+
+        remote_settings = (
+            bool(app.config.get("CONTROL_PLANE_URL")),
+            bool(app.config.get("NODE_TOKEN")),
+        )
+        if remote_settings[0] != remote_settings[1]:
+            raise RuntimeError(
+                "Remote inline nodes require both CONTROL_PLANE_URL and NODE_TOKEN."
+            )
+        remote_node = all(remote_settings)
+        lists = EnforcementLists()
+        if not remote_node:
+            from app.services.policy import build_policy_payload, latest_policy
+
+            with app.app_context():
+                active_policy = latest_policy()
+                if active_policy is None:
+                    from app.services.policy import create_policy_snapshot
+
+                    active_policy = create_policy_snapshot("system")
+                    db.session.commit()
+                refresh_lists(
+                    lists,
+                    build_policy_payload(active_policy.version_number),
+                )
+        policy = build_policy(app.config, lists=lists)
         app.wsgi_app = FlaskInlineMiddleware(
             app.wsgi_app,
             policy,
             mode=app.config.get("NODE_MODE", "gateway"),
             node_id=app.config.get("NODE_NAME", "default-node"),
         )
-        if app.config.get("CONTROL_PLANE_URL") and app.config.get("NODE_TOKEN"):
+        if remote_node:
+            from app.services.node_sync import start_policy_sync
+
             start_policy_sync(app, policy.lists)
 
     # ------------------------------------------------------------------
@@ -256,10 +288,20 @@ def _validate_production_config(app: Flask) -> None:
         database_uri = database_uri.replace("postgresql://", "postgresql+psycopg://", 1)
     if not database_uri.startswith("postgresql+psycopg://"):
         raise RuntimeError("Production requires a PostgreSQL DATABASE_URL.")
+    app.config["SQLALCHEMY_DATABASE_URI"] = database_uri
+
+
+def _validate_runtime_config(app: Flask) -> None:
+    """Reject multi-worker configurations whose state is process-local."""
+    if app.config.get("TESTING"):
+        return
     if app.config.get("WEB_WORKERS", 1) > 1 and app.config.get(
         "RATELIMIT_STORAGE_URI", "memory://"
     ).startswith("memory://"):
         raise RuntimeError(
             "Multiple web workers require a shared RATELIMIT_STORAGE_URI."
         )
-    app.config["SQLALCHEMY_DATABASE_URI"] = database_uri
+    if app.config.get("WEB_WORKERS", 1) > 1 and app.config.get("INLINE_ENABLED"):
+        raise RuntimeError(
+            "Inline enforcement state is process-local; INLINE_ENABLED requires one web worker."
+        )

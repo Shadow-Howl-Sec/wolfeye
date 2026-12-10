@@ -27,20 +27,69 @@ Model predictions cannot block traffic.
 ## Architecture
 
 ```text
-Browser ──> Flask web/API ──> SQLAlchemy ──> SQLite (development)
-                                 │             PostgreSQL (production)
-                                 ├── durable job queue ──> Worker
-                                 └── scheduled jobs <──── Scheduler
+Analyst / host agent
+        │
+        ▼
+Flask web/API ── routes ── services ── SQLAlchemy ──┐
+  │                    │                           │
+  │                    ├─ observations / reports   ▼
+  │                    ├─ policy / alerting       SQLite (development)
+  │                    ├─ playbooks / email       PostgreSQL (production)
+  │                    └─ provider adapters ── IntegrationSync history
+  │                         ├─ HTTP ProviderClient ── threat feeds / reputation
+  │                         └─ MISP / OpenCTI SDKs
+  │                                                  ├─ policy snapshots,
+  │                                                  │  nodes, block/allow
+  │                                                  ├─ IOCs, enrichment,
+  │                                                  │  alerts, reviews
+  │                                                  ├─ flows, detections,
+  │                                                  │  inference outcomes
+  │                                                  ├─ jobs, heartbeats,
+  │                                                  │  integration syncs
+  │                                                  └─ users and audit records
+  │
+  ├─ durable jobs ◄── Scheduler (periodic enqueue only)
+  │        │
+  │        ▼
+  │   Worker process
+  │     ├─ feed ingestion and IOC enrichment
+  │     ├─ IOC scoring and alerting
+  │     ├─ MISP / OpenCTI synchronization
+  │     └─ queued flow inference
+  │        └─ heartbeat, job-lock refresh, stale-job recovery
+  │
+  └─ optional in-process inline middleware
+       ├─ local node: build its initial policy from the database
+       └─ remote node --GET snapshot--> Flask web/API
+                    <--checksummed snapshot--
+                    --POST ack/failure------>
 
-Protected application <── Inline data plane ──> policy snapshots
-                                  │
-                           optional capture
+Review block decision ──> policy service ──> blocklist + version + audit
+Optional packet capture ──> observations / flow records ──> detections
+                                                         └─> parity + mode gate
+                                                              ├─> inference job
+                                                              └─> recorded skip reason
 ```
 
 The web process handles requests and persists work. The worker performs
-feed-sync, enrichment, inference, and other queued jobs. The scheduler creates
-periodic jobs and must run as one process, not once per web worker. Registered
-nodes retrieve checksummed policy snapshots and report their applied version.
+feed-sync, enrichment, scoring, alerting, inference, and integration jobs. It
+claims durable jobs, refreshes its lock while running, records a heartbeat, and
+recovers stale claims at startup. The scheduler only enqueues periodic work and
+must run as one process. Registered remote nodes pull checksummed policy
+snapshots; enforcement mutations do not push policy into those nodes.
+
+The database contains users; IOCs and enrichment; alerts, reviews, and audit
+records; flow records, detections, and inference outcomes; policy versions,
+nodes, node sync status, blocklist and allowlist entries; durable jobs and
+process heartbeats; and provider integration history. Services also implement
+observation intake and extraction, alerting and playbooks, incident reports,
+and optional SMTP notifications.
+
+Feed and reputation HTTP adapters use the shared `ProviderClient` for bounded
+retries, `Retry-After` handling, provider-scoped request pacing, and short-lived
+GET caching. Enrichment caching and feed, enrichment, and external-integration
+history use the shared database sync helpers and `IntegrationSync` records.
+MISP and OpenCTI retain their SDK transport adapters.
 
 ## Requirements
 
@@ -126,8 +175,9 @@ Run the web, worker, and scheduler as separate managed processes. The included
 `Procfile` defines `web`, `worker`, `scheduler`, and migration `release`
 commands. The production configuration requires the background services to be
 healthy. If more than one web worker is configured, use shared rate-limit
-storage; inline state and the default in-memory rate limiter are intended for a
-single web worker.
+storage. Inline enforcement state is process-local and `INLINE_ENABLED` is
+limited to one web worker; a shared Flask rate-limit backend does not share the
+inline policy or rate counters.
 
 ## Accounts and permissions
 
@@ -162,7 +212,7 @@ all supported settings. Common options:
 | `WEB_WORKERS` | Number of web workers | `1` |
 | `RATELIMIT_STORAGE_URI` | Rate-limit storage; configure shared storage for multiple workers | `memory://` |
 | `CORS_ORIGINS` | Allowed cross-origin browser origins | Empty |
-| `NODE_MODE` | Inline mode: `gateway`, `middleware`, or `host` | `gateway` |
+| `NODE_MODE` | Mode label accepted by the Flask inline middleware: `gateway`, `middleware`, or `host` | `gateway` |
 | `INLINE_ENABLED` | Enable the inline decision layer | `false` |
 | `UPSTREAM_URLS` | Upstream targets for gateway mode | `http://127.0.0.1:5000` |
 | `BLOCKING_ENABLED` | Permit configured deterministic blocks | `true` |
@@ -189,11 +239,14 @@ credentials needed by the deployment: `VIRUSTOTAL_API_KEY`,
 `MISP_KEY`, `OPENCTI_URL`, and `OPENCTI_TOKEN`. Secrets are not returned by the
 API. Never commit `.env` or credential-bearing configuration.
 
-When inline mode, `CONTROL_PLANE_URL`, and `NODE_TOKEN` are configured, the web
-app starts a policy polling thread. It validates policy checksums, applies
-snapshots, and reports acknowledgements or failures. Keep this in-process
-configuration to one web worker unless the node-sync design is moved to a
-dedicated shared process.
+With `INLINE_ENABLED=true`, a local node builds its initial enforcement lists
+from the database at startup. A remote node must set both `CONTROL_PLANE_URL`
+and `NODE_TOKEN`; it starts with no local database policy and pulls validated
+snapshots from the control-plane API. The polling thread currently runs inside
+the web process, so the inline middleware and node sync are restricted to one
+web worker. The three `NODE_MODE` values are accepted labels for this same
+middleware; distinct gateway, host-agent, or standalone proxy processes are not
+implemented. Moving remote node sync to a dedicated process is future work.
 
 ## Enforcement behavior
 
@@ -297,7 +350,10 @@ accumulator has not been demonstrated to match CICIDS2017 extraction semantics
 for flow direction, active/idle periods, and units. Therefore,
 `FLOW_FEATURES_PARITY_VALIDATED=false` by default; live inference is skipped
 with an explicit reason until a separate dataset-based validation is completed.
-Model output remains advisory and cannot authorize a block.
+The detection route persists the detection, then queues inference only when
+parity is validated and `FLOW_MODEL_MODE` is `shadow` or `advisory`; otherwise
+it records a skipped inference outcome and reason. Model output remains
+advisory and cannot authorize a block.
 
 Packet capture is opt-in and requires appropriate OS permissions. For encrypted
 pass-through traffic, visibility is generally limited to network and flow
@@ -428,13 +484,14 @@ The test configuration uses in-memory SQLite.
 
 ```text
 app/
-  models/        SQLAlchemy persistence models
+  models/        SQLAlchemy persistence models (including runtime outcomes)
   routes/        Flask API and browser routes
-  services/      jobs, policy, inference, ingestion, enrichment, capture
+  services/      policy, inference, jobs, providers, alerting, playbooks, reports
+  ml/            IOC scoring adapter
   templates/     Jinja2 web console
   static/        JavaScript and CSS
 core/            shared event, list, rate, and inline-policy logic
-ml/cnn_lstm/     model code and inference adapter
+ml/cnn_lstm/     CNN-LSTM model and inference_model adapter
 migrations/      Alembic migration history
 scripts/         web launcher, worker, scheduler, and account creation
 tests/           unittest coverage

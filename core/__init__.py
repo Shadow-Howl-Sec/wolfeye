@@ -3,7 +3,7 @@
 from core.events import Event, EventValidationError
 from core.lists import EnforcementLists, ListEntry
 from core.rate import RateDecision, RateEngine
-from core.inline import InlineDecision, InlinePolicy, InlineRequest, InlineResult
+from core.inline_policy import InlineDecision, InlinePolicy, InlineRequest, InlineResult
 
 __all__ = [
     "EnforcementLists",
