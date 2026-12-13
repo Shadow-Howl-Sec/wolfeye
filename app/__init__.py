@@ -31,7 +31,11 @@ migrate = Migrate(compare_type=True)
 csrf = CSRFProtect()
 
 
-def create_app(config_name: str | None = None) -> Flask:
+def create_app(
+    config_name: str | None = None,
+    *,
+    inline_enabled: bool | None = None,
+) -> Flask:
     """
     Application factory.
 
@@ -52,6 +56,10 @@ def create_app(config_name: str | None = None) -> Flask:
     env = config_name or os.getenv("FLASK_ENV", "development")
     cfg = config_map.get(env, config_map["development"])
     app.config.from_object(cfg)
+    if inline_enabled is not None:
+        app.config["INLINE_ENABLED"] = inline_enabled
+        if inline_enabled:
+            app.config["WEB_WORKERS"] = 1
     _validate_runtime_config(app)
     if env == "production":
         _validate_production_config(app)

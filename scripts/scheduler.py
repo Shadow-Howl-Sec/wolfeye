@@ -15,7 +15,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
     )
-    app = create_app()
+    app = create_app(inline_enabled=False)
     scheduler = start_scheduler(app)
     stopped = threading.Event()
 

@@ -20,7 +20,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
     )
-    app = create_app()
+    app = create_app(inline_enabled=False)
     process_id = make_process_id("worker")
     stopped = threading.Event()
 

@@ -18,7 +18,7 @@ Model predictions cannot block traffic.
 - Optional VirusTotal, AbuseIPDB, Shodan, MISP, and OpenCTI integrations.
 - A database-backed job queue with idempotency, bounded retries, stale-job
   recovery, and worker heartbeats.
-- Separate web, worker, and scheduler processes.
+- Separate web, worker, scheduler, and inline node processes.
 - Versioned enforcement snapshots with checksums, node authentication,
   acknowledgements, rollback, and emergency disable.
 - Optional metadata-only packet capture and a backend inference interface for
@@ -27,69 +27,86 @@ Model predictions cannot block traffic.
 ## Architecture
 
 ```text
-Analyst / host agent
-        │
-        ▼
-Flask web/API ── routes ── services ── SQLAlchemy ──┐
-  │                    │                           │
-  │                    ├─ observations / reports   ▼
-  │                    ├─ policy / alerting       SQLite (development)
-  │                    ├─ playbooks / email       PostgreSQL (production)
-  │                    └─ provider adapters ── IntegrationSync history
-  │                         ├─ HTTP ProviderClient ── threat feeds / reputation
-  │                         └─ MISP / OpenCTI SDKs
-  │                                                  ├─ policy snapshots,
-  │                                                  │  nodes, block/allow
-  │                                                  ├─ IOCs, enrichment,
-  │                                                  │  alerts, reviews
-  │                                                  ├─ flows, detections,
-  │                                                  │  inference outcomes
-  │                                                  ├─ jobs, heartbeats,
-  │                                                  │  integration syncs
-  │                                                  └─ users and audit records
-  │
-  ├─ durable jobs ◄── Scheduler (periodic enqueue only)
-  │        │
-  │        ▼
-  │   Worker process
-  │     ├─ feed ingestion and IOC enrichment
-  │     ├─ IOC scoring and alerting
-  │     ├─ MISP / OpenCTI synchronization
-  │     └─ queued flow inference
-  │        └─ heartbeat, job-lock refresh, stale-job recovery
-  │
-  └─ optional in-process inline middleware
-       ├─ local node: build its initial policy from the database
-       └─ remote node --GET snapshot--> Flask web/API
-                    <--checksummed snapshot--
-                    --POST ack/failure------>
+Analyst ──browser session + CSRF──> Flask web/API ──routes / services────────────┐
+                                     │  GET /api/detections                      │
+Host agent ──agent token───────────>│  POST /api/detections/analyze             │
+                                     │  POST /api/observations                    │
+                                     │                                            ▼
+                                     │                                  SQL persistence
+                                     │                             SQLAlchemy + Alembic
+                                     │                    SQLite (development) / PostgreSQL
+                                     │                              ├─ users, audit records
+                                     │                              ├─ IOCs, enrichments
+                                     │                              ├─ alerts, review items
+                                     │                              ├─ block/allow entries
+                                     │                              ├─ policy snapshots, nodes
+                                     │                              ├─ jobs, heartbeats
+                                     │                              ├─ flows, detections
+                                     │                              ├─ inference outcomes
+                                     │                              └─ provider sync history
+                                     │
+                                     ├─ policy service ──builds snapshots from database
+                                     │        ▲                            │
+                                     │        └── review block / rollback ─┘
+                                     │                                     │ snapshot API
+                                     │                                     ▼
+Clients ──> Inline node process (one worker) <──policy sync loop
+              │   sync loop replaces local in-memory snapshot
+              │   middleware evaluates snapshot; no DB query per request
+              ├──> core/ library: events · lists · rate · redaction
+              │                    inline decisions; memory only
+              ▼
+        Protected application
 
-Review block decision ──> policy service ──> blocklist + version + audit
-Optional packet capture ──> observations / flow records ──> detections
-                                                         └─> parity + mode gate
-                                                              ├─> inference job
-                                                              └─> recorded skip reason
+Worker provider adapters ──> ProviderClient ──> feeds / reputation / MISP / OpenCTI
+                                       │
+                                       └── retries + rate pacing
+Scheduler (enqueue only) ──> durable jobs ──> Worker process
+                                             ingestion · enrichment · scoring
+                                             alerting · provider sync · inference
+                                             heartbeat · job recovery
+
+Optional packet capture / metadata ──> flow analysis ──> detection persistence
+                                               │
+                                               ▼
+                                    FLOW_FEATURES_PARITY_VALIDATED
+                                               + FLOW_MODEL_MODE gate
+                                               ├─ failed/skipped check → persist outcome
+                                               │                         and reason
+                                               └─ parity true + shadow/advisory
+                                                          │
+                                                          ▼
+                                                  inference worker
+                                                    ├─ shadow → persist only
+                                                    └─ advisory finding
+                                                       → review item (eligible alert)
 ```
 
-The web process handles requests and persists work. The worker performs
-feed-sync, enrichment, scoring, alerting, inference, and integration jobs. It
-claims durable jobs, refreshes its lock while running, records a heartbeat, and
-recovers stale claims at startup. The scheduler only enqueues periodic work and
-must run as one process. Registered remote nodes pull checksummed policy
-snapshots; enforcement mutations do not push policy into those nodes.
+The web process serves the analyst UI and APIs; browser mutations require a
+session and CSRF token. Host agents submit observations to
+`POST /api/observations` with an agent token. The dedicated `node` process is
+the inline data plane and runs one worker: its sync loop pulls checksummed
+snapshots from the policy service, replaces its in-memory enforcement lists,
+and acknowledges the version. The middleware evaluates each request against
+that in-memory snapshot; it never queries the database. The policy service
+builds snapshots from persisted policy records. Enforcement mutations do not
+push snapshots to nodes.
 
-The database contains users; IOCs and enrichment; alerts, reviews, and audit
-records; flow records, detections, and inference outcomes; policy versions,
-nodes, node sync status, blocklist and allowlist entries; durable jobs and
-process heartbeats; and provider integration history. Services also implement
-observation intake and extraction, alerting and playbooks, incident reports,
-and optional SMTP notifications.
+The worker claims durable jobs, refreshes its lock while running, records a
+heartbeat, and recovers stale claims at startup. The scheduler only enqueues
+periodic work and must run as one process. Feed, reputation, MISP, and OpenCTI
+HTTP calls all use `ProviderClient` for bounded retries, `Retry-After`
+handling, provider-scoped request pacing, and GET caching. The database is
+managed with SQLAlchemy and Flask-Migrate/Alembic; it stores users, IOCs,
+enrichments, alerts, review items, block and allow entries, policy snapshots,
+nodes, jobs and heartbeats, flow records, detections, inference outcomes,
+model registry entries, and provider sync history.
 
-Feed and reputation HTTP adapters use the shared `ProviderClient` for bounded
-retries, `Retry-After` handling, provider-scoped request pacing, and short-lived
-GET caching. Enrichment caching and feed, enrichment, and external-integration
-history use the shared database sync helpers and `IntegrationSync` records.
-MISP and OpenCTI retain their SDK transport adapters.
+**Background processing** includes the single-worker node data plane and policy
+sync loop, the durable-job worker, and the periodic scheduler. Only eligible
+high-confidence non-benign advisory findings associated with an alert create
+or update an open review item; shadow findings are persisted without entering
+the review queue.
 
 ## Requirements
 
@@ -158,7 +175,7 @@ automatic schema creation and demo-user seeding.
 Apply migrations before starting the services:
 
 ```bash
-flask --app "app:create_app('production')" db upgrade
+flask --app "scripts.web:create_app('production')" db upgrade
 ```
 
 Create the first account from an environment already configured for production:
@@ -171,13 +188,13 @@ python -m scripts.create_user --username admin --role admin
 The account-creation command prompts for a password and requires at least 12
 characters; it does not accept a password as a command-line argument.
 
-Run the web, worker, and scheduler as separate managed processes. The included
-`Procfile` defines `web`, `worker`, `scheduler`, and migration `release`
-commands. The production configuration requires the background services to be
-healthy. If more than one web worker is configured, use shared rate-limit
-storage. Inline enforcement state is process-local and `INLINE_ENABLED` is
-limited to one web worker; a shared Flask rate-limit backend does not share the
-inline policy or rate counters.
+Run the web, node, worker, and scheduler as separate managed processes. The
+included `Procfile` defines `web`, `node`, `worker`, `scheduler`, and migration
+`release` commands. The node process is intentionally single-worker because
+its enforcement snapshot and rate counters are process-local. The web process
+can scale independently; if more than one web worker is configured, use shared
+rate-limit storage. The production configuration requires background services
+to be healthy.
 
 ## Accounts and permissions
 
@@ -213,7 +230,7 @@ all supported settings. Common options:
 | `RATELIMIT_STORAGE_URI` | Rate-limit storage; configure shared storage for multiple workers | `memory://` |
 | `CORS_ORIGINS` | Allowed cross-origin browser origins | Empty |
 | `NODE_MODE` | Mode label accepted by the Flask inline middleware: `gateway`, `middleware`, or `host` | `gateway` |
-| `INLINE_ENABLED` | Enable the inline decision layer | `false` |
+| `INLINE_ENABLED` | Enable inline decisions for direct app-factory deployments; Procfile web/worker/scheduler processes disable it and the node process enables it | `false` |
 | `UPSTREAM_URLS` | Upstream targets for gateway mode | `http://127.0.0.1:5000` |
 | `BLOCKING_ENABLED` | Permit configured deterministic blocks | `true` |
 | `DRY_RUN` | Record would-block decisions without rejecting traffic | `false` |
@@ -239,14 +256,14 @@ credentials needed by the deployment: `VIRUSTOTAL_API_KEY`,
 `MISP_KEY`, `OPENCTI_URL`, and `OPENCTI_TOKEN`. Secrets are not returned by the
 API. Never commit `.env` or credential-bearing configuration.
 
-With `INLINE_ENABLED=true`, a local node builds its initial enforcement lists
-from the database at startup. A remote node must set both `CONTROL_PLANE_URL`
-and `NODE_TOKEN`; it starts with no local database policy and pulls validated
-snapshots from the control-plane API. The polling thread currently runs inside
-the web process, so the inline middleware and node sync are restricted to one
-web worker. The three `NODE_MODE` values are accepted labels for this same
-middleware; distinct gateway, host-agent, or standalone proxy processes are not
-implemented. Moving remote node sync to a dedicated process is future work.
+The `web` Procfile process always disables inline enforcement. The dedicated
+`node` process enables the inline middleware and starts policy synchronization
+in that process, independently of the web worker count. A remote node must set
+both `CONTROL_PLANE_URL` and `NODE_TOKEN`; it starts with an empty in-memory
+snapshot and loads validated versions from the control-plane policy API. A
+local node without a control-plane URL initializes its first snapshot from the
+database at startup. The `NODE_MODE` values remain labels for the inline
+middleware; they do not select separate proxy implementations.
 
 ## Enforcement behavior
 
@@ -353,7 +370,9 @@ with an explicit reason until a separate dataset-based validation is completed.
 The detection route persists the detection, then queues inference only when
 parity is validated and `FLOW_MODEL_MODE` is `shadow` or `advisory`; otherwise
 it records a skipped inference outcome and reason. Model output remains
-advisory and cannot authorize a block.
+advisory and cannot authorize a block. In advisory mode, a non-benign result
+above `FLOW_ALERT_CONFIDENCE` adds model evidence to the open review item for
+its associated alert. Shadow results are persisted without entering review.
 
 Packet capture is opt-in and requires appropriate OS permissions. For encrypted
 pass-through traffic, visibility is generally limited to network and flow

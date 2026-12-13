@@ -3,9 +3,13 @@ import unittest
 from unittest.mock import patch
 
 from app import create_app, db
+from app.models.alert import Alert
 from app.models.background_job import BackgroundJob
 from app.models.flow_record import FlowRecord
+from app.models.ioc import IOC
+from app.models.review_item import ReviewItem
 from app.models.runtime import InferenceResult, ModelRegistry
+from app.models.threat_detection import ThreatDetection
 from app.services.inference import (
     _artifact_descriptor,
     process_flow_inference,
@@ -118,6 +122,7 @@ class InferenceTests(unittest.TestCase):
         }
         with self.app.app_context():
             self.app.config["FLOW_FEATURES_PARITY_VALIDATED"] = True
+            self.app.config["FLOW_MODEL_MODE"] = "advisory"
             flow = FlowRecord(
                 flow_id="validated-flow",
                 features=json.dumps({"model_features": payload}),
@@ -125,6 +130,28 @@ class InferenceTests(unittest.TestCase):
             )
             db.session.add(flow)
             db.session.flush()
+            ioc = IOC(value="198.51.100.10", type="ip", source="test")
+            db.session.add(ioc)
+            db.session.flush()
+            alert = Alert(
+                ioc_id=ioc.id,
+                risk_score=0.9,
+                anomaly_score=0.9,
+                severity="critical",
+                status="open",
+            )
+            db.session.add(alert)
+            db.session.flush()
+            db.session.add(ThreatDetection(
+                flow_record_id=flow.id,
+                alert_id=alert.id,
+                source_ip="203.0.113.10",
+                destination_ip=ioc.value,
+                protocol="tcp",
+                threat_type="test",
+                severity="critical",
+                score=0.9,
+            ))
             result = queue_or_skip_flow_inference(flow, payload)
             db.session.commit()
             self.assertEqual(result.inference_status, "pending")
@@ -139,7 +166,7 @@ class InferenceTests(unittest.TestCase):
                 "model_checksum": descriptor["model_checksum"],
                 "feature_schema_version": descriptor["feature_schema_version"],
                 "predict_sample": lambda self, features: {
-                    "prediction": "Normal Traffic",
+                    "prediction": "DDoS",
                     "confidence_pct": 91.0,
                 },
             },
@@ -150,8 +177,78 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(output["status"], "succeeded")
         with self.app.app_context():
             persisted = db.session.get(InferenceResult, result_id)
-            self.assertEqual(persisted.prediction_class, "Normal Traffic")
+            self.assertEqual(persisted.prediction_class, "DDoS")
             self.assertEqual(persisted.confidence, 0.91)
+            item = ReviewItem.query.one()
+            self.assertEqual(
+                json.loads(item.evidence_json)["model_inference"]["inference_result_id"],
+                result_id,
+            )
+
+    def test_shadow_prediction_does_not_create_review_item(self):
+        descriptor = _artifact_descriptor()
+        if descriptor is None:
+            self.skipTest("model artifacts are not installed")
+        payload = {
+            "schema_version": descriptor["feature_schema_version"],
+            "feature_names": descriptor["feature_names"],
+            "values": {name: 0.0 for name in descriptor["feature_names"]},
+        }
+        with self.app.app_context():
+            self.app.config["FLOW_FEATURES_PARITY_VALIDATED"] = True
+            self.app.config["FLOW_MODEL_MODE"] = "shadow"
+            flow = FlowRecord(
+                flow_id="shadow-flow",
+                features=json.dumps({"model_features": payload}),
+                protocol="tcp",
+            )
+            db.session.add(flow)
+            db.session.flush()
+            ioc = IOC(value="198.51.100.11", type="ip", source="test")
+            db.session.add(ioc)
+            db.session.flush()
+            alert = Alert(
+                ioc_id=ioc.id,
+                risk_score=0.9,
+                anomaly_score=0.9,
+                severity="critical",
+                status="open",
+            )
+            db.session.add(alert)
+            db.session.flush()
+            db.session.add(ThreatDetection(
+                flow_record_id=flow.id,
+                alert_id=alert.id,
+                source_ip="203.0.113.11",
+                destination_ip=ioc.value,
+                protocol="tcp",
+                threat_type="test",
+                severity="critical",
+                score=0.9,
+            ))
+            result = queue_or_skip_flow_inference(flow, payload)
+            db.session.commit()
+            flow_id = flow.id
+            result_id = result.id
+
+        predictor = type(
+            "Predictor",
+            (),
+            {
+                "model_checksum": descriptor["model_checksum"],
+                "feature_schema_version": descriptor["feature_schema_version"],
+                "predict_sample": lambda self, features: {
+                    "prediction": "DDoS",
+                    "confidence_pct": 91.0,
+                },
+            },
+        )
+        with patch("ml.cnn_lstm.inference_model.IntrusionPredictor", predictor):
+            output = process_flow_inference(self.app, flow_id, result_id)
+
+        self.assertEqual(output["status"], "succeeded")
+        with self.app.app_context():
+            self.assertEqual(ReviewItem.query.count(), 0)
 
 
 if __name__ == "__main__":

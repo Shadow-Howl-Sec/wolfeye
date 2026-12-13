@@ -16,8 +16,11 @@ from flask import current_app
 from sqlalchemy import select
 
 from app import db
+from app.models.alert import Alert
 from app.models.flow_record import FlowRecord
+from app.models.review_item import ReviewItem
 from app.models.runtime import InferenceResult, ModelRegistry
+from app.models.threat_detection import ThreatDetection
 from app.services.jobs import PermanentJobError, enqueue_job
 
 logger = logging.getLogger(__name__)
@@ -236,9 +239,65 @@ def process_flow_inference(app: Any, flow_record_id: int, inference_result_id: i
         result.confidence = float(prediction["confidence_pct"]) / 100.0
         result.inference_status = "succeeded"
         result.skip_reason = None
+        prediction_class = (result.prediction_class or "").strip().lower()
+        if (
+            app.config.get("FLOW_MODEL_MODE", "shadow") == "advisory"
+            and prediction_class
+            and result.confidence >= app.config.get("FLOW_ALERT_CONFIDENCE", 0.90)
+            and prediction_class not in {"benign", "normal", "normal traffic"}
+        ):
+            _record_advisory_review(flow_record_id, result)
         db.session.commit()
         return {
             "status": result.inference_status,
             "prediction": result.prediction_class,
             "confidence": result.confidence,
         }
+
+
+def _record_advisory_review(flow_record_id: int, result: InferenceResult) -> None:
+    detection = db.session.scalar(
+        select(ThreatDetection)
+        .where(ThreatDetection.flow_record_id == flow_record_id)
+        .order_by(ThreatDetection.id.desc())
+        .limit(1)
+    )
+    if detection is None or detection.alert_id is None:
+        return
+    alert = db.session.get(Alert, detection.alert_id)
+    if alert is None:
+        return
+    item = db.session.scalar(
+        select(ReviewItem).where(ReviewItem.alert_id == alert.id).limit(1)
+    )
+    if item is not None and item.status != "open":
+        return
+
+    evidence = {
+        "ioc_id": alert.ioc.id,
+        "ioc_value": alert.ioc.value,
+        "ioc_type": alert.ioc.type,
+        "risk_score": alert.ioc.risk_score,
+        "anomaly_score": alert.ioc.anomaly_score,
+        "severity": alert.severity,
+        "status": alert.status,
+        "created_at": alert.created_at.isoformat(),
+        "source": alert.ioc.source,
+        "model_inference": {
+            "inference_result_id": result.id,
+            "flow_record_id": flow_record_id,
+            "prediction_class": result.prediction_class,
+            "confidence": result.confidence,
+        },
+    }
+    if item is None:
+        db.session.add(
+            ReviewItem(
+                alert_id=alert.id,
+                subject=alert.ioc.value,
+                evidence_json=json.dumps(evidence),
+                status="open",
+            )
+        )
+    else:
+        item.evidence_json = json.dumps(evidence)
