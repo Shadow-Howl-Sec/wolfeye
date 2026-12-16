@@ -4,10 +4,13 @@ WolfEye is a Flask-based threat-intelligence and response platform for
 application traffic and network-flow metadata. It combines indicator
 ingestion, enrichment, analysis, analyst review, and deterministic enforcement.
 
-**Safety model:** threat intelligence and machine-learning results are evidence,
-not automatic block decisions. Traffic is blocked only by an explicitly
-configured enforcement rule, such as a blocklist match or a rate-limit rule.
-Model predictions cannot block traffic.
+**Safety model:** model predictions are evidence and cannot block traffic.
+Threat-intelligence IOC scores at or above `AUTO_BLOCK_MIN_SCORE` (default
+`0.75`) create an audited block for supported IP, domain, and URL indicators
+(one-hour default TTL). Lower alert-eligible scores go to analyst review with
+enrichment details. The risk score is a heuristic, not a calibrated
+probability. Allowlist entries take precedence; non-public IPs and indicators
+unsupported by the HTTP gateway are not auto-blocked.
 
 ## What it provides
 
@@ -87,10 +90,11 @@ session and CSRF token. Host agents submit observations to
 `POST /api/observations` with an agent token. The dedicated `node` process is
 the inline data plane and runs one worker: its sync loop pulls checksummed
 snapshots from the policy service, replaces its in-memory enforcement lists,
-and acknowledges the version. The middleware evaluates each request against
+and acknowledges the version. Local nodes poll the database-backed snapshot.
+The middleware evaluates each request against
 that in-memory snapshot; it never queries the database. The policy service
-builds snapshots from persisted policy records. Enforcement mutations do not
-push snapshots to nodes.
+builds snapshots from persisted policy records. Policy changes reach local
+nodes through local polling and remote nodes through their control-plane polling.
 
 The worker claims durable jobs, refreshes its lock while running, records a
 heartbeat, and recovers stale claims at startup. The scheduler only enqueues
@@ -103,10 +107,11 @@ nodes, jobs and heartbeats, flow records, detections, inference outcomes,
 model registry entries, and provider sync history.
 
 **Background processing** includes the single-worker node data plane and policy
-sync loop, the durable-job worker, and the periodic scheduler. Only eligible
-high-confidence non-benign advisory findings associated with an alert create
-or update an open review item; shadow findings are persisted without entering
-the review queue.
+sync loop, the durable-job worker, and the periodic scheduler. Alert-eligible
+IOC scores below the auto-block threshold create or update an open review item
+with enrichment details. Only eligible high-confidence non-benign advisory
+findings associated with an alert enter the review queue; shadow findings are
+persisted without review.
 
 ## Requirements
 
@@ -233,6 +238,8 @@ all supported settings. Common options:
 | `INLINE_ENABLED` | Enable inline decisions for direct app-factory deployments; Procfile web/worker/scheduler processes disable it and the node process enables it | `false` |
 | `UPSTREAM_URLS` | Upstream targets for gateway mode | `http://127.0.0.1:5000` |
 | `BLOCKING_ENABLED` | Permit configured deterministic blocks | `true` |
+| `AUTO_BLOCK_MIN_SCORE` | IOC risk score at or above which supported threat indicators are auto-blocked | `0.75` |
+| `AUTO_BLOCK_TTL_SECONDS` | Expiration time for an automated threat-intel block | `3600` |
 | `DRY_RUN` | Record would-block decisions without rejecting traffic | `false` |
 | `RATE_LIMIT_REQUESTS` | Request threshold per source and time window | `100` |
 | `RATE_LIMIT_CONNECTIONS` | Connection threshold per source and time window | `50` |
@@ -256,6 +263,14 @@ credentials needed by the deployment: `VIRUSTOTAL_API_KEY`,
 `MISP_KEY`, `OPENCTI_URL`, and `OPENCTI_TOKEN`. Secrets are not returned by the
 API. Never commit `.env` or credential-bearing configuration.
 
+The IOC inventory's **Live lookup** action queues an uncached lookup for an
+indicator using configured VirusTotal, AbuseIPDB, and Shodan credentials. The
+background worker records provider sync results, refreshes the IOC risk score,
+and runs alert/review/block handling. Public feed ingestion from URLhaus,
+ThreatFox, MalwareBazaar, and Feodo Tracker remains scheduled and does not
+require those reputation API credentials. Provider outages are recorded and do
+not erase previously stored provider data.
+
 The `web` Procfile process always disables inline enforcement. The dedicated
 `node` process enables the inline middleware and starts policy synchronization
 in that process, independently of the web worker count. A remote node must set
@@ -272,7 +287,8 @@ middleware; they do not select separate proxy implementations.
 | Active blocklist match | Block, unless dry-run or blocking is disabled |
 | Rate-limit violation | Apply the configured deterministic response |
 | Allowlist match | Exempt the matching indicator from enforcement |
-| Threat-intelligence match | Record evidence and send it for analyst review |
+| IOC risk score at or above `AUTO_BLOCK_MIN_SCORE` | Auto-block supported IP, domain, or URL indicators for the configured TTL; otherwise send for review |
+| Alert-eligible IOC score below the auto-block threshold | Record enrichment evidence and send it for analyst review |
 | Advisory model result | Record evidence and send it for analyst review |
 | Shadow model result | Log the result; do not block |
 | No match | Allow |
@@ -291,10 +307,19 @@ enforcement in a production path.
 | Rate limit exceeded | Block, or `dry_run_blocked` in dry-run mode | Reject unless dry-run or blocking is disabled | Rate counters update locally |
 | Protected network | Exclude from blocklist and rate enforcement | Pass | No automated block |
 | `BLOCKING_ENABLED=false` | Allow deterministic block and rate signals | Pass | No block; threat and advisory signals still follow review behavior |
-| Threat intelligence match | Review | Pass | Evidence and analyst review only |
+| IOC risk score at or above auto-block threshold | Block, unless allowlisted, blocking is disabled, or indicator is unsupported | Reject matching gateway requests unless dry-run | Audited, expiring policy block |
+| Alert-eligible IOC score below auto-block threshold | Review | Pass | Evidence and enrichment details appear in analyst review |
 | Shadow model result | Allowed/logged | Pass | No review and no block |
 | Advisory model result | Review | Pass | Evidence and analyst review only |
 | No signal | Allow | Pass | No block |
+
+WolfEye's inline adapter is an HTTP application gateway/middleware, not a
+general-purpose VPN or host firewall. It can enforce policy only on traffic
+routed through an enabled WolfEye gateway or a compatible enrolled node.
+Protecting arbitrary applications, databases, servers, or devices requires
+deploying/routing them through that enforcement point or building a
+platform-specific host/network agent; the Flask service alone cannot inspect
+or block traffic on unrelated machines.
 
 ## CNN-LSTM and packet capture
 
@@ -399,6 +424,8 @@ authentication. Main endpoints:
 | `GET` | `/api/system/audit` | Read recent audit events |
 | `GET` | `/api/iocs` | Search and list indicators |
 | `GET` | `/api/iocs/<id>` | Read indicator details |
+| `POST` | `/api/iocs/<id>/enrich` | Queue an uncached live provider lookup (analyst+) |
+| `GET` | `/api/iocs/enrichment-jobs/<job_id>` | Read live lookup status (analyst+) |
 | `GET` | `/api/iocs/<id>/audit` | Read indicator history |
 | `GET` | `/api/iocs/export` | Export indicators |
 | `GET` | `/api/alerts` | List alerts |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -9,6 +10,7 @@ from typing import Any
 from urllib.parse import urljoin
 
 import requests
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.services.inline_middleware import refresh_lists
 from core.lists import EnforcementLists
@@ -96,5 +98,45 @@ def start_policy_sync(app: Any, lists: EnforcementLists) -> threading.Thread | N
         daemon=True,
     )
     app.extensions["wolfeye_policy_sync_thread"] = thread
+    thread.start()
+    return thread
+
+
+def _local_sync_loop(app: Any, lists: EnforcementLists) -> None:
+    interval = max(1, int(app.config.get("ENFORCEMENT_POLL_SECONDS", 5)))
+    while True:
+        try:
+            sync_local_policy_once(app, lists)
+        except (SQLAlchemyError, ValueError, TypeError):
+            logger.exception("Local policy synchronization failed")
+        time.sleep(interval)
+
+
+def sync_local_policy_once(app: Any, lists: EnforcementLists) -> int | None:
+    """Load the latest database policy into this process's in-memory lists."""
+    with app.app_context():
+        from app.services.policy import latest_policy
+
+        policy = latest_policy()
+        if policy is None:
+            return None
+        payload = json.loads(policy.policy_json)
+        payload["checksum"] = policy.checksum
+        refresh_lists(lists, payload)
+        return policy.version_number
+
+
+def start_local_policy_sync(app: Any, lists: EnforcementLists) -> threading.Thread | None:
+    """Poll local policy snapshots so worker updates reach this node."""
+    thread = app.extensions.get("wolfeye_local_policy_sync_thread")
+    if thread is not None:
+        return thread
+    thread = threading.Thread(
+        target=_local_sync_loop,
+        args=(app, lists),
+        name=f"wolfeye-local-policy-sync-{app.config.get('NODE_NAME', 'node')}",
+        daemon=True,
+    )
+    app.extensions["wolfeye_local_policy_sync_thread"] = thread
     thread.start()
     return thread

@@ -57,10 +57,16 @@ class ProviderClient:
         provider: str,
         method: str,
         url: str,
+        *,
+        use_cache: bool = True,
         **kwargs: Any,
     ) -> requests.Response:
         method = method.upper()
-        cache_key = self._cache_key(method, url, kwargs) if method == "GET" else None
+        cache_key = (
+            self._cache_key(method, url, kwargs)
+            if method == "GET" and use_cache
+            else None
+        )
         now = time.monotonic()
         if cache_key is not None:
             with self._lock:

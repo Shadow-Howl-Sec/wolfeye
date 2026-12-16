@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_JOBS = {
     "ingestion",
     "enrichment",
+    "ioc_enrichment",
     "scoring",
     "misp_sync",
     "opencti_sync",
@@ -328,6 +329,12 @@ def _dispatch_job(app, job: BackgroundJob) -> Any:
     if job.job_type == "enrichment":
         from app.services.enrichment_service import run_enrichment
         return run_enrichment(app)
+    if job.job_type == "ioc_enrichment":
+        ioc_id = payload.get("ioc_id")
+        if isinstance(ioc_id, bool) or not isinstance(ioc_id, int) or ioc_id < 1:
+            raise PermanentJobError("IOC enrichment job requires a positive integer ioc_id")
+        from app.services.enrichment_service import run_enrichment
+        return run_enrichment(app, ioc_id=ioc_id, force=True)
     if job.job_type == "scoring":
         from app.ml.ioc_scoring import score_pending_iocs
         from app.services.alerting import run_alerting

@@ -80,6 +80,8 @@ class BaseConfig:
     # Keep legacy env var support for older deployments.
     ALERT_MIN_SCORE: float = float(os.getenv("ALERT_MIN_SCORE", os.getenv("ANOMALY_ALERT_THRESHOLD", "0.6")))
     ANOMALY_ALERT_THRESHOLD: float = ALERT_MIN_SCORE
+    AUTO_BLOCK_MIN_SCORE: float = float(os.getenv("AUTO_BLOCK_MIN_SCORE", "0.75"))
+    AUTO_BLOCK_TTL_SECONDS: int = int(os.getenv("AUTO_BLOCK_TTL_SECONDS", "3600"))
 
     ALERT_SEVERITY_BANDS: dict[str, float] = {
         "low": float(os.getenv("ALERT_SEVERITY_LOW", "0.60")),
@@ -129,7 +131,6 @@ class BaseConfig:
         os.getenv("FLOW_FEATURES_PARITY_VALIDATED", "false").lower() == "true"
     )
     FLOW_ALERT_CONFIDENCE: float = float(os.getenv("FLOW_ALERT_CONFIDENCE", "0.90"))
-    AUTO_BLOCK_ON_CRITICAL_IOC_MATCH: bool = os.getenv("AUTO_BLOCK_ON_CRITICAL_IOC_MATCH", "false").lower() == "true"
     EVENT_BATCH_MAX: int = int(os.getenv("EVENT_BATCH_MAX", "500"))
     EVENT_RETENTION_DAYS: int = int(os.getenv("EVENT_RETENTION_DAYS", "7"))
 

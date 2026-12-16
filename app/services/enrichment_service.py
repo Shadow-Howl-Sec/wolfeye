@@ -50,7 +50,13 @@ class ProviderEnrichmentError(RuntimeError):
 # VirusTotal
 # ---------------------------------------------------------------------------
 
-def _enrich_virustotal(value: str, ioc_type: str, api_key: str) -> dict[str, Any] | None:
+def _enrich_virustotal(
+    value: str,
+    ioc_type: str,
+    api_key: str,
+    *,
+    use_cache: bool = True,
+) -> dict[str, Any] | None:
     """Query VirusTotal v3 for a URL, domain, IP, or file hash."""
     if not api_key:
         return None
@@ -72,7 +78,11 @@ def _enrich_virustotal(value: str, ioc_type: str, api_key: str) -> dict[str, Any
             return None
 
         resp = provider_client.get(
-            "virustotal", endpoint, headers=headers, timeout=REQUEST_TIMEOUT
+            "virustotal",
+            endpoint,
+            headers=headers,
+            timeout=REQUEST_TIMEOUT,
+            use_cache=use_cache,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -111,7 +121,13 @@ def _enrich_virustotal(value: str, ioc_type: str, api_key: str) -> dict[str, Any
 # AbuseIPDB
 # ---------------------------------------------------------------------------
 
-def _enrich_abuseipdb(value: str, ioc_type: str, api_key: str) -> dict[str, Any] | None:
+def _enrich_abuseipdb(
+    value: str,
+    ioc_type: str,
+    api_key: str,
+    *,
+    use_cache: bool = True,
+) -> dict[str, Any] | None:
     """Query AbuseIPDB v2. Only works for IP indicators."""
     if not api_key or ioc_type != IOCType.IP:
         return None
@@ -123,6 +139,7 @@ def _enrich_abuseipdb(value: str, ioc_type: str, api_key: str) -> dict[str, Any]
             headers={"Key": api_key, "Accept": "application/json"},
             params={"ipAddress": value, "maxAgeInDays": 90, "verbose": True},
             timeout=REQUEST_TIMEOUT,
+            use_cache=use_cache,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -151,7 +168,13 @@ def _enrich_abuseipdb(value: str, ioc_type: str, api_key: str) -> dict[str, Any]
 # Shodan
 # ---------------------------------------------------------------------------
 
-def _enrich_shodan(value: str, ioc_type: str, api_key: str) -> dict[str, Any] | None:
+def _enrich_shodan(
+    value: str,
+    ioc_type: str,
+    api_key: str,
+    *,
+    use_cache: bool = True,
+) -> dict[str, Any] | None:
     """Query Shodan host info. Only works for IP indicators."""
     if not api_key or ioc_type != IOCType.IP:
         return None
@@ -162,6 +185,7 @@ def _enrich_shodan(value: str, ioc_type: str, api_key: str) -> dict[str, Any] | 
             f"https://api.shodan.io/shodan/host/{value}",
             params={"key": api_key},
             timeout=REQUEST_TIMEOUT,
+            use_cache=use_cache,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -197,6 +221,8 @@ def enrich_ioc(
     ioc: IOC,
     config: dict[str, str],
     provider_counts: dict[str, dict[str, int]] | None = None,
+    *,
+    force: bool = False,
 ) -> bool:
     """
     Enrich a single IOC using all configured APIs.
@@ -209,7 +235,7 @@ def enrich_ioc(
         True if any enrichment data was saved, False otherwise.
     """
     # Cache check: skip if recently enriched
-    if ioc.enrichment and ioc.enrichment.last_updated:
+    if not force and ioc.enrichment and ioc.enrichment.last_updated:
         age = datetime.now(timezone.utc) - ioc.enrichment.last_updated.replace(tzinfo=timezone.utc)
         if age < timedelta(hours=CACHE_HOURS):
             logger.debug("Skipping enrichment for IOC %d (cached)", ioc.id)
@@ -223,9 +249,15 @@ def enrich_ioc(
     shodan_key = config.get("SHODAN_API_KEY", "")
 
     provider_calls = (
-        ("virustotal", lambda: _enrich_virustotal(ioc.value, ioc.type, vt_key)),
-        ("abuseipdb", lambda: _enrich_abuseipdb(ioc.value, ioc.type, abuse_key)),
-        ("shodan", lambda: _enrich_shodan(ioc.value, ioc.type, shodan_key)),
+        ("virustotal", lambda: _enrich_virustotal(
+            ioc.value, ioc.type, vt_key, use_cache=not force
+        )),
+        ("abuseipdb", lambda: _enrich_abuseipdb(
+            ioc.value, ioc.type, abuse_key, use_cache=not force
+        )),
+        ("shodan", lambda: _enrich_shodan(
+            ioc.value, ioc.type, shodan_key, use_cache=not force
+        )),
     )
     provider_data: dict[str, dict[str, Any] | None] = {}
     for provider, call in provider_calls:
@@ -285,13 +317,21 @@ def enrich_ioc(
     return True
 
 
-def run_enrichment(app, batch_size: int = 50) -> dict[str, int]:
+def run_enrichment(
+    app,
+    batch_size: int = 50,
+    *,
+    ioc_id: int | None = None,
+    force: bool = False,
+) -> dict[str, int]:
     """
     Enrich all un-enriched (or stale) IOCs in batches.
 
     Args:
         app:        Flask application instance.
         batch_size: Max IOCs to process per scheduler run.
+        ioc_id:     Optional IOC to refresh immediately.
+        force:      Bypass IOC and HTTP response caches for a live lookup.
 
     Returns:
         Summary dict.
@@ -301,18 +341,24 @@ def run_enrichment(app, batch_size: int = 50) -> dict[str, int]:
 
         # Pick IOCs with no enrichment or stale enrichment
         stale_cutoff = datetime.now(timezone.utc) - timedelta(hours=CACHE_HOURS)
-        iocs = (
-            IOC.query
-            .outerjoin(Enrichment)
-            .filter(
-                db.or_(
-                    Enrichment.id.is_(None),
-                    Enrichment.last_updated < stale_cutoff,
+        if ioc_id is not None:
+            ioc = db.session.get(IOC, ioc_id)
+            if ioc is None:
+                raise ValueError(f"IOC with id={ioc_id} not found")
+            iocs = [ioc]
+        else:
+            iocs = (
+                IOC.query
+                .outerjoin(Enrichment)
+                .filter(
+                    db.or_(
+                        Enrichment.id.is_(None),
+                        Enrichment.last_updated < stale_cutoff,
+                    )
                 )
+                .limit(batch_size)
+                .all()
             )
-            .limit(batch_size)
-            .all()
-        )
 
         provider_counts = {
             provider: {"succeeded": 0, "failed": 0, "skipped": 0}
@@ -326,7 +372,7 @@ def run_enrichment(app, batch_size: int = 50) -> dict[str, int]:
         skipped = 0
         for ioc in iocs:
             try:
-                result = enrich_ioc(ioc, config, provider_counts)
+                result = enrich_ioc(ioc, config, provider_counts, force=force)
             except Exception as exc:
                 for sync in sync_records.values():
                     fail_provider_sync(sync, exc)
@@ -358,8 +404,27 @@ def run_enrichment(app, batch_size: int = 50) -> dict[str, int]:
                 error=f"{failures} provider requests failed" if failures else None,
             )
 
-        summary = {"iocs_processed": len(iocs), "enriched": enriched, "skipped": skipped}
-        logger.info("Enrichment run: %s", summary)
         if total_failures and not total_successes:
             raise ProviderEnrichmentError("all configured enrichment requests failed")
+
+        if ioc_id is not None:
+            from app.ml.ioc_scoring import score_ioc
+            from app.models.audit_log import AuditAction, AuditLog
+            from app.models.ioc import ScoreMethod
+            from app.services.alerting import run_alerting
+
+            ioc = iocs[0]
+            ioc.risk_score = score_ioc(ioc)
+            ioc.score_method = ScoreMethod.HEURISTIC
+            db.session.add(AuditLog(
+                ioc_id=ioc.id,
+                action=AuditAction.SCORED,
+                performed_by="system",
+                detail=f"risk_score={ioc.risk_score:.4f}; live enrichment",
+            ))
+            db.session.commit()
+            run_alerting(app, ioc_id=ioc.id)
+
+        summary = {"iocs_processed": len(iocs), "enriched": enriched, "skipped": skipped}
+        logger.info("Enrichment run: %s", summary)
         return summary

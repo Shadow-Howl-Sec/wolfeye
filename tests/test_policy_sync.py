@@ -2,8 +2,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from app import create_app, db
-from app.services.node_sync import sync_policy_once
+from app.models.block_entry import BlockEntry
+from app.services.node_sync import sync_local_policy_once, sync_policy_once
 from app.services.inline_middleware import refresh_lists
+from app.services.policy import create_policy_snapshot
 from core.lists import EnforcementLists
 
 
@@ -144,6 +146,19 @@ class PolicySyncTests(unittest.TestCase):
         self.assertEqual(version, snapshot["version"])
         self.assertEqual(lists.version, snapshot["version"])
         self.assertEqual(post.call_args.kwargs["json"]["checksum"], snapshot["checksum"])
+
+    def test_local_node_refreshes_lists_from_latest_database_policy(self):
+        with self.app.app_context():
+            db.session.add(BlockEntry(kind="ip", value="8.8.8.8", active=True))
+            policy = create_policy_snapshot("system")
+            db.session.commit()
+            policy_version = policy.version_number
+
+        lists = EnforcementLists()
+        version = sync_local_policy_once(self.app, lists)
+
+        self.assertEqual(version, policy_version)
+        self.assertTrue(lists.is_blocked("8.8.8.8"))
 
 
 if __name__ == "__main__":

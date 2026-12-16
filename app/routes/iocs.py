@@ -14,14 +14,18 @@ GET  /api/iocs/<id>/audit    — audit trail for an IOC
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request, Response, session
 
 from app import db, limiter
+from app.models.background_job import BackgroundJob
 from app.models.ioc import IOC, IOCType, IOCStatus
 from app.models.enrichment_model import Enrichment
 from app.routes.auth import analyst_required, login_required
+from app.services.jobs import enqueue_job
 from app.services.playbooks import (
     mark_investigated,
     add_to_watchlist,
@@ -149,6 +153,48 @@ def get_ioc(ioc_id: int):
     """Return a single IOC with enrichment data and its risk/anomaly scores."""
     ioc = IOC.query.get_or_404(ioc_id)
     return jsonify(ioc.to_dict(include_enrichment=True)), 200
+
+
+@iocs_bp.route("/<int:ioc_id>/enrich", methods=["POST"])
+@analyst_required
+@limiter.limit("10 per minute")
+def queue_live_enrichment(ioc_id: int):
+    """Queue an uncached reputation lookup for an IOC."""
+    ioc = IOC.query.get_or_404(ioc_id)
+    minute_key = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+    job = enqueue_job(
+        "ioc_enrichment",
+        {"ioc_id": ioc.id},
+        idempotency_key=f"ioc-enrichment:{ioc.id}:{minute_key}",
+    )
+    return jsonify({
+        "message": "Live enrichment queued",
+        "job": {
+            "id": job.id,
+            "status": job.status,
+            "created_at": job.created_at.isoformat(),
+        },
+    }), 202
+
+
+@iocs_bp.route("/enrichment-jobs/<int:job_id>", methods=["GET"])
+@analyst_required
+def live_enrichment_status(job_id: int):
+    """Return status for an IOC live-enrichment job."""
+    job = db.session.get(BackgroundJob, job_id)
+    if job is None or job.job_type != "ioc_enrichment":
+        return jsonify({"error": "enrichment job not found"}), 404
+    try:
+        result = json.loads(job.result_json) if job.result_json else None
+    except ValueError:
+        result = None
+    return jsonify({
+        "id": job.id,
+        "status": job.status,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "result": result,
+        "error": job.last_error_summary,
+    }), 200
 
 
 # ---------------------------------------------------------------------------

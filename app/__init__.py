@@ -155,6 +155,9 @@ def create_app(
                     lists,
                     build_policy_payload(active_policy.version_number),
                 )
+            from app.services.node_sync import start_local_policy_sync
+
+            start_local_policy_sync(app, lists)
         policy = build_policy(app.config, lists=lists)
         app.wsgi_app = FlaskInlineMiddleware(
             app.wsgi_app,
@@ -301,6 +304,12 @@ def _validate_production_config(app: Flask) -> None:
 
 def _validate_runtime_config(app: Flask) -> None:
     """Reject multi-worker configurations whose state is process-local."""
+    threshold = float(app.config.get("AUTO_BLOCK_MIN_SCORE", 0.75))
+    if not 0.0 <= threshold <= 1.0:
+        raise RuntimeError("AUTO_BLOCK_MIN_SCORE must be between 0 and 1.")
+    ttl = int(app.config.get("AUTO_BLOCK_TTL_SECONDS", 3600))
+    if not 1 <= ttl <= 365 * 24 * 60 * 60:
+        raise RuntimeError("AUTO_BLOCK_TTL_SECONDS must be between 1 and 31536000.")
     if app.config.get("TESTING"):
         return
     if app.config.get("WEB_WORKERS", 1) > 1 and app.config.get(

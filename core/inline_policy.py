@@ -71,7 +71,7 @@ class InlineResult:
 
 
 class InlinePolicy:
-    """Evaluate a request without allowing ML or intel to block it."""
+    """Evaluate policy lists and deterministic rate rules, not live model output."""
 
     def __init__(
         self,
@@ -96,7 +96,7 @@ class InlinePolicy:
         )
 
     def evaluate(self, request: InlineRequest) -> InlineResult:
-        """Return the only decision an adapter may enforce for this request."""
+        """Evaluate deterministic rules from the loaded policy snapshot."""
         protected = False
         try:
             protected = any(
