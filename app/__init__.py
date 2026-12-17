@@ -164,6 +164,8 @@ def create_app(
             policy,
             mode=app.config.get("NODE_MODE", "gateway"),
             node_id=app.config.get("NODE_NAME", "default-node"),
+            upstream_urls=tuple(app.config.get("UPSTREAM_URLS", ())),
+            upstream_timeout=app.config.get("UPSTREAM_TIMEOUT_SECONDS", 30),
         )
         if remote_node:
             from app.services.node_sync import start_policy_sync
@@ -206,6 +208,11 @@ def _migrate_sqlite_schema() -> None:
         "audit_log": {
             "actor_type": "VARCHAR(32) NOT NULL DEFAULT 'system'",
             "node_id": "INTEGER",
+        },
+        "enrichment": {
+            "vt_updated_at": "DATETIME",
+            "abuseipdb_updated_at": "DATETIME",
+            "shodan_updated_at": "DATETIME",
         },
     }
 

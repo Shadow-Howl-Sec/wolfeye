@@ -46,16 +46,19 @@ class Enrichment(db.Model):
     vt_reputation: int | None = db.Column(db.Integer, nullable=True)
     vt_detections: int | None = db.Column(db.Integer, nullable=True)        # malicious count
     vt_total_engines: int | None = db.Column(db.Integer, nullable=True)     # total engine count
+    vt_updated_at: datetime | None = db.Column(db.DateTime(timezone=True), nullable=True)
 
     # AbuseIPDB
     abuseipdb_score: int | None = db.Column(db.Integer, nullable=True)      # 0-100 confidence
     abuseipdb_country: str | None = db.Column(db.String(8), nullable=True)  # ISO country code
     abuseipdb_isp: str | None = db.Column(db.String(256), nullable=True)
+    abuseipdb_updated_at: datetime | None = db.Column(db.DateTime(timezone=True), nullable=True)
 
     # Shodan
     shodan_ports: str | None = db.Column(db.Text, nullable=True)  # JSON list e.g. "[22, 80, 443]"
     shodan_org: str | None = db.Column(db.String(256), nullable=True)
     shodan_country: str | None = db.Column(db.String(8), nullable=True)
+    shodan_updated_at: datetime | None = db.Column(db.DateTime(timezone=True), nullable=True)
 
     # Unified country (best available: AbuseIPDB → Shodan → None)
     country: str | None = db.Column(db.String(8), nullable=True)
@@ -94,11 +97,20 @@ class Enrichment(db.Model):
             "vt_reputation": self.vt_reputation,
             "vt_detections": self.vt_detections,
             "vt_total_engines": self.vt_total_engines,
+            "vt_updated_at": self.vt_updated_at.isoformat() if self.vt_updated_at else None,
             "abuseipdb_score": self.abuseipdb_score,
             "abuseipdb_country": self.abuseipdb_country,
             "abuseipdb_isp": self.abuseipdb_isp,
+            "abuseipdb_updated_at": (
+                self.abuseipdb_updated_at.isoformat()
+                if self.abuseipdb_updated_at else None
+            ),
             "shodan_ports": self.shodan_ports_list,
             "shodan_org": self.shodan_org,
+            "shodan_updated_at": (
+                self.shodan_updated_at.isoformat()
+                if self.shodan_updated_at else None
+            ),
             "country": self.country,
             "last_updated": self.last_updated.isoformat(),
         }

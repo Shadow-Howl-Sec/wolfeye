@@ -286,11 +286,17 @@ def enrich_ioc(
         enrichment = Enrichment()
         enrichment.ioc_id = ioc.id
 
-    for source_data in (vt_data, abuse_data, shodan_data):
+    now = datetime.now(timezone.utc)
+    for source_data, timestamp_field in (
+        (vt_data, "vt_updated_at"),
+        (abuse_data, "abuseipdb_updated_at"),
+        (shodan_data, "shodan_updated_at"),
+    ):
         if source_data:
             for key, val in source_data.items():
                 if hasattr(enrichment, key) and val is not None:
                     setattr(enrichment, key, val)
+            setattr(enrichment, timestamp_field, now)
 
     # Best-effort country resolution
     country = (
@@ -299,7 +305,7 @@ def enrich_ioc(
     )
     if country:
         enrichment.country = country
-    enrichment.last_updated = datetime.now(timezone.utc)
+    enrichment.last_updated = now
 
     db.session.add(enrichment)
 

@@ -141,6 +141,9 @@ def complete_job(job: BackgroundJob, result: Any) -> bool:
             last_error_code=None,
             last_error_summary=None,
             updated_at=now,
+            idempotency_key=(
+                None if job.job_type == "ioc_enrichment" else job.idempotency_key
+            ),
         )
     )
     if update_result.rowcount != 1:
@@ -174,6 +177,8 @@ def fail_job(job: BackgroundJob, error: Exception) -> bool:
         "locked_by": None,
         "updated_at": now,
     })
+    if job.job_type == "ioc_enrichment" and values["status"] == JobStatus.FAILED:
+        values["idempotency_key"] = None
     update_result = db.session.execute(
         update(BackgroundJob)
         .where(

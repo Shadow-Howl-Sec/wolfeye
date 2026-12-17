@@ -44,6 +44,9 @@ class ProviderClient:
         self._session = requests.Session()
         self._session.mount("http://", HTTPAdapter(max_retries=retry))
         self._session.mount("https://", HTTPAdapter(max_retries=retry))
+        self._no_retry_session = requests.Session()
+        self._no_retry_session.mount("http://", HTTPAdapter(max_retries=0))
+        self._no_retry_session.mount("https://", HTTPAdapter(max_retries=0))
         self._cache_seconds = cache_seconds
         self._cache_size = cache_size
         self._cache: OrderedDict[str, tuple[float, int, dict, bytes, str, str]] = (
@@ -59,6 +62,7 @@ class ProviderClient:
         url: str,
         *,
         use_cache: bool = True,
+        retry: bool = True,
         **kwargs: Any,
     ) -> requests.Response:
         method = method.upper()
@@ -83,7 +87,8 @@ class ProviderClient:
                 if delay > 0:
                     time.sleep(delay)
             self._last_request[provider] = time.monotonic()
-        response = self._session.request(method, url, **kwargs)
+        session = self._session if retry else self._no_retry_session
+        response = session.request(method, url, **kwargs)
         if cache_key is not None and response.ok and self._cache_seconds > 0:
             cached = (
                 time.monotonic() + self._cache_seconds,

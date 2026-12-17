@@ -95,6 +95,12 @@ The middleware evaluates each request against
 that in-memory snapshot; it never queries the database. The policy service
 builds snapshots from persisted policy records. Policy changes reach local
 nodes through local polling and remote nodes through their control-plane polling.
+Allowed requests handled in `gateway` mode are forwarded to configured
+`UPSTREAM_URLS` targets in round-robin order; blocked requests are rejected
+before forwarding. The gateway preserves the request path and query, streams
+the upstream response, and returns `502` when the upstream cannot be reached.
+WebSocket upgrades are not supported. `middleware` and `host` modes continue
+to pass allowed requests to the wrapped WSGI application instead of proxying.
 
 The worker claims durable jobs, refreshes its lock while running, records a
 heartbeat, and recovers stale claims at startup. The scheduler only enqueues
@@ -234,9 +240,10 @@ all supported settings. Common options:
 | `WEB_WORKERS` | Number of web workers | `1` |
 | `RATELIMIT_STORAGE_URI` | Rate-limit storage; configure shared storage for multiple workers | `memory://` |
 | `CORS_ORIGINS` | Allowed cross-origin browser origins | Empty |
-| `NODE_MODE` | Mode label accepted by the Flask inline middleware: `gateway`, `middleware`, or `host` | `gateway` |
+| `NODE_MODE` | Inline request handling: `gateway` reverse-proxies allowed requests; `middleware` and `host` pass them to the wrapped WSGI app | `gateway` |
 | `INLINE_ENABLED` | Enable inline decisions for direct app-factory deployments; Procfile web/worker/scheduler processes disable it and the node process enables it | `false` |
-| `UPSTREAM_URLS` | Upstream targets for gateway mode | `http://127.0.0.1:5000` |
+| `UPSTREAM_URLS` | Comma-separated HTTP(S) upstream base URLs used round-robin in gateway mode | `http://127.0.0.1:5000` |
+| `UPSTREAM_TIMEOUT_SECONDS` | Timeout for each gateway upstream request | `30` |
 | `BLOCKING_ENABLED` | Permit configured deterministic blocks | `true` |
 | `AUTO_BLOCK_MIN_SCORE` | IOC risk score at or above which supported threat indicators are auto-blocked | `0.75` |
 | `AUTO_BLOCK_TTL_SECONDS` | Expiration time for an automated threat-intel block | `3600` |
@@ -266,7 +273,12 @@ API. Never commit `.env` or credential-bearing configuration.
 The IOC inventory's **Live lookup** action queues an uncached lookup for an
 indicator using configured VirusTotal, AbuseIPDB, and Shodan credentials. The
 background worker records provider sync results, refreshes the IOC risk score,
-and runs alert/review/block handling. Public feed ingestion from URLhaus,
+and runs alert/review/block handling. Provider values are retained when a
+lookup fails or returns no record, but retained values alone do not count as
+fresh evidence for automatic blocking. Auto-blocking uses supported provider
+evidence updated within the last 24 hours, along with recent curated-feed
+evidence; stale data remains visible in enrichment and review reports. Public
+feed ingestion from URLhaus,
 ThreatFox, MalwareBazaar, and Feodo Tracker remains scheduled and does not
 require those reputation API credentials. Provider outages are recorded and do
 not erase previously stored provider data.
@@ -277,8 +289,7 @@ in that process, independently of the web worker count. A remote node must set
 both `CONTROL_PLANE_URL` and `NODE_TOKEN`; it starts with an empty in-memory
 snapshot and loads validated versions from the control-plane policy API. A
 local node without a control-plane URL initializes its first snapshot from the
-database at startup. The `NODE_MODE` values remain labels for the inline
-middleware; they do not select separate proxy implementations.
+database at startup and polls for new database-backed snapshots.
 
 ## Enforcement behavior
 

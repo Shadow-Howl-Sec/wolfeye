@@ -300,4 +300,10 @@ def _record_advisory_review(flow_record_id: int, result: InferenceResult) -> Non
             )
         )
     else:
-        item.evidence_json = json.dumps(evidence)
+        try:
+            previous = json.loads(item.evidence_json or "{}")
+        except ValueError:
+            previous = {"previous_evidence_raw": item.evidence_json}
+        if not isinstance(previous, dict):
+            previous = {"previous_evidence": previous}
+        item.evidence_json = json.dumps({**previous, **evidence})

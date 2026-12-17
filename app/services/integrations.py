@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import urljoin
 
@@ -50,6 +51,7 @@ def _provider_json(
     *,
     headers: dict[str, str],
     verify: bool = True,
+    retry: bool = True,
     **kwargs: Any,
 ) -> Any:
     response = provider_client.request(
@@ -58,6 +60,7 @@ def _provider_json(
         url,
         headers=headers,
         verify=verify,
+        retry=retry,
         timeout=30,
         **kwargs,
     )
@@ -68,7 +71,13 @@ def _provider_json(
     return payload
 
 
-def _misp_request(config: dict[str, Any], endpoint: str, payload: dict[str, Any]) -> Any:
+def _misp_request(
+    config: dict[str, Any],
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    retry: bool = True,
+) -> Any:
     base_url = config["MISP_URL"].rstrip("/") + "/"
     return _provider_json(
         "misp",
@@ -80,6 +89,7 @@ def _misp_request(config: dict[str, Any], endpoint: str, payload: dict[str, Any]
             "Content-Type": "application/json",
         },
         verify=config.get("MISP_VERIFY_SSL", True),
+        retry=retry,
         json=payload,
     )
 
@@ -90,7 +100,6 @@ def _pull_misp(config: dict[str, Any], limit: int = 100) -> dict[str, Any]:
     response = _misp_request(config, "events/restSearch", {
         "returnFormat": "json",
         "limit": limit,
-        "metadata": True,
     })
     events = response.get("response", response) if isinstance(response, dict) else response
     if isinstance(events, dict):
@@ -106,7 +115,12 @@ def _pull_misp(config: dict[str, Any], limit: int = 100) -> dict[str, Any]:
             kind = _misp_type(attribute.get("type", ""), value)
             if not value or not kind:
                 continue
-            entries.append({"value": value, "type": kind, "source": "misp"})
+            entries.append({
+                "value": value,
+                "type": kind,
+                "source": "misp",
+                "first_seen": datetime.now(timezone.utc),
+            })
             contexts.append({"value": value, "external_id": event_id, "data": event})
     inserted, duplicates = ingest_iocs(entries)
     _store_contexts("misp", contexts)
@@ -127,7 +141,7 @@ def publish_misp(ioc: IOC, config: dict[str, Any]) -> str:
             "distribution": 0,
             "Attribute": [{"type": ioc.type, "value": ioc.value, "to_ids": True}],
         },
-    })
+    }, retry=False)
     event = created.get("Event", created) if isinstance(created, dict) else {}
     event_id = str(event.get("id", ""))
     if not event_id:
@@ -171,7 +185,12 @@ def _pull_opencti(config: dict[str, Any], limit: int = 100) -> dict[str, Any]:
         value = _stix_value(indicator.get("pattern", ""))
         kind = _misp_type(indicator.get("pattern_type", ""), value)
         if value and kind:
-            entries.append({"value": value, "type": kind, "source": "opencti"})
+            entries.append({
+                "value": value,
+                "type": kind,
+                "source": "opencti",
+                "first_seen": datetime.now(timezone.utc),
+            })
             contexts.append({"value": value, "external_id": indicator.get("id"), "data": indicator})
     inserted, duplicates = ingest_iocs(entries)
     _store_contexts("opencti", contexts)

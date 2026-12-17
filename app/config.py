@@ -99,6 +99,7 @@ class BaseConfig:
     UPSTREAM_URLS: list[str] = [
         value.strip() for value in os.getenv("UPSTREAM_URLS", "http://127.0.0.1:5000").split(",") if value.strip()
     ]
+    UPSTREAM_TIMEOUT_SECONDS: float = float(os.getenv("UPSTREAM_TIMEOUT_SECONDS", "30"))
     LISTEN_HOST: str = os.getenv("LISTEN_HOST", "0.0.0.0")
     LISTEN_PORT: int = int(os.getenv("LISTEN_PORT", "8080"))
     TLS_CERT_PATH: str = os.getenv("TLS_CERT_PATH", "")

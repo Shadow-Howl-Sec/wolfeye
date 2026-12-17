@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
@@ -13,19 +14,47 @@ from app.models.audit_log import AuditAction, AuditLog
 from app.models.ioc import IOC, ScoreMethod
 
 logger = logging.getLogger(__name__)
+FRESH_INTEL_HOURS = 24
 
 
-def score_ioc(ioc: IOC) -> float:
-    """Return the heuristic risk score used by the live decision engine."""
+def score_ioc(
+    ioc: IOC,
+    *,
+    fresh_only: bool = False,
+    now: datetime | None = None,
+) -> float:
+    """Return a heuristic IOC score, optionally using only recent intel."""
     enrichment = ioc.enrichment
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=FRESH_INTEL_HOURS)
+
+    def is_fresh(updated_at: datetime | None) -> bool:
+        if updated_at is None:
+            return False
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        return updated_at >= cutoff
+
     score = 0.0
-    if ioc.source in {"urlhaus", "threatfox", "malwarebazaar", "feodo_tracker"}:
+    feed_sources = {"urlhaus", "threatfox", "malwarebazaar", "feodo_tracker"}
+    source_is_fresh = not fresh_only or is_fresh(ioc.created_at)
+    if ioc.source in feed_sources and source_is_fresh:
         score += 0.55
     if enrichment:
-        score += min((enrichment.vt_detections or 0) / 20.0, 0.25)
-        score += min((enrichment.abuseipdb_score or 0) / 400.0, 0.25)
-        score += min(len(enrichment.shodan_ports_list) / 40.0, 0.10)
-        if enrichment.vt_reputation is not None and enrichment.vt_reputation < 0:
+        vt_fresh = not fresh_only or is_fresh(enrichment.vt_updated_at)
+        abuse_fresh = not fresh_only or is_fresh(enrichment.abuseipdb_updated_at)
+        shodan_fresh = not fresh_only or is_fresh(enrichment.shodan_updated_at)
+        if vt_fresh:
+            score += min((enrichment.vt_detections or 0) / 20.0, 0.25)
+        if abuse_fresh:
+            score += min((enrichment.abuseipdb_score or 0) / 400.0, 0.25)
+        if shodan_fresh:
+            score += min(len(enrichment.shodan_ports_list) / 40.0, 0.10)
+        if (
+            vt_fresh
+            and enrichment.vt_reputation is not None
+            and enrichment.vt_reputation < 0
+        ):
             score += 0.10
     return round(min(score, 1.0), 4)
 

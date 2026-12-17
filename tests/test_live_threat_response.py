@@ -1,8 +1,10 @@
 import json
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from app import create_app, db
+from app.models.alert import Alert
 from app.models.allow_entry import AllowEntry
 from app.models.background_job import BackgroundJob
 from app.models.block_entry import BlockEntry
@@ -28,6 +30,7 @@ class LiveThreatResponseTests(unittest.TestCase):
 
     def test_high_risk_public_indicator_gets_expiring_policy_block(self):
         with self.app.app_context():
+            checked_at = datetime.now(timezone.utc)
             ioc = IOC(
                 value="8.8.8.8",
                 type="ip",
@@ -35,6 +38,11 @@ class LiveThreatResponseTests(unittest.TestCase):
                 risk_score=0.75,
                 anomaly_score=0.75,
                 score_method="heuristic",
+            )
+            ioc.enrichment = Enrichment(
+                vt_detections=4,
+                vt_total_engines=70,
+                vt_updated_at=checked_at,
             )
             db.session.add(ioc)
             db.session.commit()
@@ -88,6 +96,10 @@ class LiveThreatResponseTests(unittest.TestCase):
                 anomaly_score=0.9,
                 score_method="heuristic",
             )
+            ioc.enrichment = Enrichment(
+                vt_detections=4,
+                vt_updated_at=datetime.now(timezone.utc),
+            )
             db.session.add(ioc)
             db.session.add(AllowEntry(kind="ip", value=ioc.value, reason="trusted"))
             db.session.commit()
@@ -107,6 +119,7 @@ class LiveThreatResponseTests(unittest.TestCase):
                 anomaly_score=0.95,
                 score_method="heuristic",
             )
+            ioc.enrichment = Enrichment()
             db.session.add(ioc)
             db.session.commit()
 
@@ -125,6 +138,36 @@ class LiveThreatResponseTests(unittest.TestCase):
                 risk_score=0.9,
                 anomaly_score=0.9,
                 score_method="heuristic",
+            )
+            ioc.enrichment = Enrichment(
+                vt_detections=4,
+                vt_updated_at=datetime.now(timezone.utc),
+            )
+            db.session.add(ioc)
+            db.session.commit()
+
+            run_alerting(self.app)
+
+            self.assertEqual(BlockEntry.query.count(), 0)
+            self.assertEqual(ReviewItem.query.count(), 1)
+
+    def test_partial_provider_refresh_does_not_make_old_fields_fresh(self):
+        with self.app.app_context():
+            now = datetime.now(timezone.utc)
+            ioc = IOC(
+                value="8.8.8.8",
+                type="ip",
+                source="threatfox",
+                risk_score=0.9,
+                anomaly_score=0.9,
+                score_method="heuristic",
+                created_at=now - timedelta(hours=1),
+            )
+            ioc.enrichment = Enrichment(
+                vt_detections=20,
+                vt_updated_at=now - timedelta(days=3),
+                abuseipdb_score=50,
+                abuseipdb_updated_at=now,
             )
             db.session.add(ioc)
             db.session.commit()
@@ -149,17 +192,27 @@ class LiveThreatResponseTests(unittest.TestCase):
         queued = self.client.post(f"/api/iocs/{ioc_id}/enrich")
         self.assertEqual(queued.status_code, 202)
         job_id = queued.get_json()["job"]["id"]
+        duplicate = self.client.post(f"/api/iocs/{ioc_id}/enrich")
+        self.assertEqual(duplicate.get_json()["job"]["id"], job_id)
 
         with (
             patch(
                 "app.services.enrichment_service._enrich_virustotal",
                 return_value={"vt_detections": 3, "vt_total_engines": 70},
-            ),
-            patch("app.services.enrichment_service._enrich_abuseipdb", return_value=None),
-            patch("app.services.enrichment_service._enrich_shodan", return_value=None),
+            ) as vt_lookup,
+            patch(
+                "app.services.enrichment_service._enrich_abuseipdb",
+                return_value=None,
+            ) as abuse_lookup,
+            patch(
+                "app.services.enrichment_service._enrich_shodan",
+                return_value=None,
+            ) as shodan_lookup,
         ):
             self.assertTrue(process_next_job(self.app, "test-worker"))
 
+        for lookup in (vt_lookup, abuse_lookup, shodan_lookup):
+            self.assertFalse(lookup.call_args.kwargs["use_cache"])
         status = self.client.get(f"/api/iocs/enrichment-jobs/{job_id}")
         self.assertEqual(status.status_code, 200)
         self.assertEqual(status.get_json()["status"], "succeeded")
@@ -167,10 +220,80 @@ class LiveThreatResponseTests(unittest.TestCase):
             ioc = db.session.get(IOC, ioc_id)
             self.assertEqual(ioc.enrichment.vt_detections, 3)
             self.assertAlmostEqual(ioc.risk_score, 0.15)
+            next_lookup = self.client.post(f"/api/iocs/{ioc_id}/enrich")
+            self.assertNotEqual(next_lookup.get_json()["job"]["id"], job_id)
             self.assertEqual(
                 BackgroundJob.query.filter_by(job_type="ioc_enrichment").count(),
-                1,
+                2,
             )
+
+    def test_auto_block_and_policy_snapshot_share_one_transaction(self):
+        with self.app.app_context():
+            ioc = IOC(
+                value="8.8.8.8",
+                type="ip",
+                source="threatfox",
+                risk_score=0.75,
+                anomaly_score=0.75,
+                score_method="heuristic",
+                enrichment=Enrichment(
+                    vt_detections=4,
+                    vt_updated_at=datetime.now(timezone.utc),
+                ),
+            )
+            db.session.add(ioc)
+            db.session.commit()
+
+            with patch(
+                "app.services.alerting.create_policy_snapshot",
+                side_effect=RuntimeError("snapshot failure"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "snapshot failure"):
+                    run_alerting(self.app)
+
+            db.session.rollback()
+            self.assertEqual(BlockEntry.query.count(), 0)
+
+    def test_alert_refresh_preserves_advisory_review_evidence(self):
+        with self.app.app_context():
+            ioc = IOC(
+                value="example.org",
+                type="domain",
+                source="manual",
+                risk_score=0.7,
+                anomaly_score=0.2,
+                score_method="heuristic",
+            )
+            db.session.add(ioc)
+            db.session.flush()
+            alert = Alert(
+                ioc_id=ioc.id,
+                risk_score=0.7,
+                anomaly_score=0.2,
+                severity="medium",
+                status="open",
+            )
+            db.session.add(alert)
+            db.session.flush()
+            db.session.add(ReviewItem(
+                alert_id=alert.id,
+                subject=ioc.value,
+                evidence_json=json.dumps({
+                    "model_inference": {"prediction_class": "DDoS"},
+                    "custom_context": "keep this evidence",
+                }),
+                status="open",
+            ))
+            db.session.commit()
+
+            run_alerting(self.app)
+
+            evidence = json.loads(ReviewItem.query.one().evidence_json)
+            self.assertEqual(
+                evidence["model_inference"]["prediction_class"],
+                "DDoS",
+            )
+            self.assertEqual(evidence["custom_context"], "keep this evidence")
 
 
 if __name__ == "__main__":

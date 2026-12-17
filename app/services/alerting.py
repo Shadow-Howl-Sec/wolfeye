@@ -30,6 +30,7 @@ from app.models.audit_log import AuditAction, AuditLog
 from app.models.block_entry import BlockEntry
 from app.models.ioc import IOC, IOCType
 from app.models.review_item import ReviewItem
+from app.ml.ioc_scoring import score_ioc
 from app.services.audit_events import add_audit_event
 from app.services.policy import create_policy_snapshot
 
@@ -106,16 +107,22 @@ def _review_evidence(alert: Alert) -> dict[str, Any]:
 
 def _ensure_review_item(alert: Alert) -> bool:
     item = ReviewItem.query.filter_by(alert_id=alert.id).first()
-    evidence = json.dumps(_review_evidence(alert))
+    evidence = _review_evidence(alert)
     if item is not None:
         if item.status == "open":
-            item.evidence_json = evidence
+            try:
+                previous = json.loads(item.evidence_json or "{}")
+            except (TypeError, ValueError):
+                previous = {"previous_evidence_raw": item.evidence_json}
+            if not isinstance(previous, dict):
+                previous = {"previous_evidence": previous}
+            item.evidence_json = json.dumps({**previous, **evidence})
             return True
         return False
     db.session.add(ReviewItem(
         alert_id=alert.id,
         subject=alert.ioc.value,
-        evidence_json=evidence,
+        evidence_json=json.dumps(evidence),
         status="open",
     ))
     return True
@@ -139,6 +146,7 @@ def _normalize_entries(entries: list[Any]) -> list[ListEntry]:
 def _auto_block_ioc(
     ioc: IOC,
     *,
+    risk_score: float,
     ttl_seconds: int,
     now: datetime,
     protected_networks: tuple[str, ...],
@@ -173,7 +181,7 @@ def _auto_block_ioc(
     entry = BlockEntry(
         kind=kind,
         value=ioc.value,
-        reason=f"Automated threat-intel block (risk score {ioc.risk_score:.2f})",
+        reason=f"Automated threat-intel block (risk score {risk_score:.2f})",
         source="auto_intel",
         created_by="system",
         expires_at=now + timedelta(seconds=ttl_seconds),
@@ -185,7 +193,7 @@ def _auto_block_ioc(
         ioc_id=ioc.id,
         action=AuditAction.BLOCK_CREATED,
         performed_by="system",
-        detail=f"Automated threat-intel block; risk_score={ioc.risk_score:.4f}",
+        detail=f"Automated threat-intel block; fresh_risk_score={risk_score:.4f}",
     ))
     add_audit_event(
         "policy.auto_block_created",
@@ -204,15 +212,6 @@ def _auto_block_ioc(
         version=blocklist.version,
     )
     return entry, False
-
-
-def _has_threat_intelligence(ioc: IOC) -> bool:
-    return ioc.source in {
-        "urlhaus",
-        "threatfox",
-        "malwarebazaar",
-        "feodo_tracker",
-    } or (ioc.enrichment is not None and ioc.enrichment.last_updated is not None)
 
 
 def run_alerting(app, *, ioc_id: int | None = None) -> dict[str, Any]:
@@ -257,6 +256,7 @@ def run_alerting(app, *, ioc_id: int | None = None) -> dict[str, Any]:
         )
 
         for ioc in scored_iocs:
+            fresh_risk_score = score_ioc(ioc, fresh_only=True, now=now)
             alert = create_alert_if_needed(ioc, ioc.risk_score, threshold)
             if alert:
                 created += 1
@@ -266,12 +266,12 @@ def run_alerting(app, *, ioc_id: int | None = None) -> dict[str, Any]:
                 skipped += 1
 
             if (
-                ioc.risk_score >= auto_block_threshold
+                fresh_risk_score >= auto_block_threshold
                 and app.config.get("BLOCKING_ENABLED", True)
-                and _has_threat_intelligence(ioc)
             ):
                 entry, already_blocked = _auto_block_ioc(
                     ioc,
+                    risk_score=fresh_risk_score,
                     ttl_seconds=auto_block_ttl,
                     now=now,
                     protected_networks=tuple(app.config.get("PROTECTED_NETWORKS", ())),

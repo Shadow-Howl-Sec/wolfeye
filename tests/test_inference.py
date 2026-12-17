@@ -152,6 +152,14 @@ class InferenceTests(unittest.TestCase):
                 severity="critical",
                 score=0.9,
             ))
+            db.session.add(ReviewItem(
+                alert_id=alert.id,
+                subject=ioc.value,
+                evidence_json=json.dumps({
+                    "existing_context": "keep this evidence",
+                }),
+                status="open",
+            ))
             result = queue_or_skip_flow_inference(flow, payload)
             db.session.commit()
             self.assertEqual(result.inference_status, "pending")
@@ -184,6 +192,8 @@ class InferenceTests(unittest.TestCase):
                 json.loads(item.evidence_json)["model_inference"]["inference_result_id"],
                 result_id,
             )
+            evidence = json.loads(item.evidence_json)
+            self.assertEqual(evidence["existing_context"], "keep this evidence")
 
     def test_shadow_prediction_does_not_create_review_item(self):
         descriptor = _artifact_descriptor()

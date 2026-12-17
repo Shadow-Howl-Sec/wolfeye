@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request, Response, session
 
@@ -161,11 +160,10 @@ def get_ioc(ioc_id: int):
 def queue_live_enrichment(ioc_id: int):
     """Queue an uncached reputation lookup for an IOC."""
     ioc = IOC.query.get_or_404(ioc_id)
-    minute_key = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
     job = enqueue_job(
         "ioc_enrichment",
         {"ioc_id": ioc.id},
-        idempotency_key=f"ioc-enrichment:{ioc.id}:{minute_key}",
+        idempotency_key=f"ioc-enrichment:{ioc.id}",
     )
     return jsonify({
         "message": "Live enrichment queued",

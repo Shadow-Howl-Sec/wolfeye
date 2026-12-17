@@ -19,17 +19,21 @@ async function loadIocs() {
           <td><button class="btn btn-sm btn-outline-info" type="button" data-enrich-id="${i.id}">Live lookup</button></td>
         </tr>`).join("")
       : '<tr><td colspan="7" class="text-center text-muted py-5">No indicators found.</td></tr>';
+    applyIocSearch();
   } catch (error) {
     body.innerHTML = '<tr><td colspan="7" class="text-center text-danger py-5">Unable to load indicators.</td></tr>';
     console.error(error);
   }
 }
 
-document.getElementById("ioc-search")?.addEventListener("input", event => {
+function applyIocSearch() {
+  const search = document.getElementById("ioc-search")?.value.toLowerCase() || "";
   document.querySelectorAll("#iocs-table tr").forEach(row => {
-    row.style.display = row.textContent.toLowerCase().includes(event.target.value.toLowerCase()) ? "" : "none";
+    row.style.display = row.textContent.toLowerCase().includes(search) ? "" : "none";
   });
-});
+}
+
+document.getElementById("ioc-search")?.addEventListener("input", applyIocSearch);
 
 document.getElementById("iocs-table")?.addEventListener("click", async event => {
   const button = event.target.closest("[data-enrich-id]");
