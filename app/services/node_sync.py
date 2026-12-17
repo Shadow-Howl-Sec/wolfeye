@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import urljoin
 
 import requests
-from sqlalchemy.exc import SQLAlchemyError
 
 from app.services.inline_middleware import refresh_lists
 from core.lists import EnforcementLists
@@ -107,7 +106,7 @@ def _local_sync_loop(app: Any, lists: EnforcementLists) -> None:
     while True:
         try:
             sync_local_policy_once(app, lists)
-        except (SQLAlchemyError, ValueError, TypeError):
+        except Exception:
             logger.exception("Local policy synchronization failed")
         time.sleep(interval)
 

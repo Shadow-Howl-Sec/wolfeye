@@ -27,6 +27,7 @@ instance/
 *.sqlite3
 
 # --- Test / coverage ---
+/tests/
 .pytest_cache/
 .coverage
 htmlcov/

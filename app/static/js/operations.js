@@ -1,5 +1,9 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+  const canOperate = ["analyst", "admin"].includes(document.body.dataset.userRole);
+  document.querySelectorAll("[data-analyst-only]").forEach((section) => {
+    section.hidden = !canOperate;
+  });
   const message = (text, kind = "success") => {
     const target = $("operations-message");
     target.replaceChildren();
@@ -75,7 +79,7 @@
     const result = await api("/api/enforcement/lists");
     $("ops-list-version").textContent = `v${result.version}`;
     const render = (items, action, color) => items.length
-      ? items.map((item) => `<div class="enforcement-row"><div><span class="badge text-bg-secondary me-2">${escape(item.kind)}</span><span class="font-monospace">${escape(item.value)}</span><small>${escape(item.reason)}</small></div><button class="btn btn-sm btn-outline-${color}" data-remove="${action}" data-id="${item.id}">Remove</button></div>`).join("")
+      ? items.map((item) => `<div class="enforcement-row"><div><span class="badge text-bg-secondary me-2">${escape(item.kind)}</span><span class="font-monospace">${escape(item.value)}</span><small>${escape(item.reason)}</small></div>${canOperate ? `<button class="btn btn-sm btn-outline-${color}" data-remove="${action}" data-id="${item.id}">Remove</button>` : ""}</div>`).join("")
       : '<div class="text-muted small">No active entries.</div>';
     $("enforcement-lists").innerHTML =
       `<h3 class="ops-list-heading">BLOCKLIST (${result.blocklist.length})</h3>${render(result.blocklist, "blocks", "danger")}` +
@@ -98,7 +102,12 @@
     const body = $("review-table");
     body.innerHTML = result.data.length ? result.data.map((item) => {
       const danger = ["critical", "high"].includes(item.severity);
-      return `<tr><td class="font-monospace">${escape(item.subject)}</td><td><span class="badge text-bg-${danger ? "danger" : "warning"}">${escape(item.severity)}</span></td><td>${Number(item.risk_score || 0).toFixed(2)}</td><td>${new Date(item.created_at).toLocaleString()}</td><td>${item.status === "open" ? `<button class="btn btn-sm btn-outline-danger me-1" data-review-block="${item.id}">Block</button><button class="btn btn-sm btn-outline-success" data-review-clear="${item.id}">Allow</button>` : `<span class="text-muted">${escape(item.status)}</span>`}</td></tr>`;
+      const decision = !canOperate && item.status === "open"
+        ? '<span class="small text-muted">Analyst access required</span>'
+        : item.status === "open"
+          ? `<button class="btn btn-sm btn-outline-danger me-1" data-review-block="${item.id}">Block</button><button class="btn btn-sm btn-outline-success" data-review-clear="${item.id}">Allow</button>`
+          : `<span class="text-muted">${escape(item.status)}</span>`;
+      return `<tr><td class="font-monospace">${escape(item.subject)}</td><td><span class="badge text-bg-${danger ? "danger" : "warning"}">${escape(item.severity)}</span></td><td>${Number(item.risk_score || 0).toFixed(2)}</td><td>${new Date(item.created_at).toLocaleString()}</td><td>${decision}</td></tr>`;
     }).join("") : '<tr><td colspan="5" class="text-center text-muted py-4">No review items found.</td></tr>';
     body.querySelectorAll("[data-review-block]").forEach((button) => decideReview(button, "block"));
     body.querySelectorAll("[data-review-clear]").forEach((button) => decideReview(button, "clear"));
@@ -153,14 +162,15 @@
   });
 
   async function refresh() {
-    const tasks = [
-      loadHealth(),
-      loadLists(),
-      loadReviews(),
-      loadIntegrationHistory(),
-      loadNodes(),
-      loadAuditHistory(),
-    ];
+    const tasks = [loadLists(), loadReviews()];
+    if (canOperate) {
+      tasks.push(
+        loadHealth(),
+        loadIntegrationHistory(),
+        loadNodes(),
+        loadAuditHistory(),
+      );
+    }
     const results = await Promise.allSettled(tasks);
     const failures = results.filter((result) => result.status === "rejected");
     if (failures.length) message(failures[0].reason.message, "danger");

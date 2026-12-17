@@ -21,7 +21,7 @@
   {% block head_extra %}{% endblock %}
 </head>
 
-<body class="wolfeye-dark">
+<body class="wolfeye-dark" data-user-role="{{ session.get('user_role', '') }}">
 
   <!-- ── Sidebar ─────────────────────────────────────────────────────── -->
   <nav id="sidebar" class="sidebar d-flex flex-column">

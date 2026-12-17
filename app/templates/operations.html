@@ -10,15 +10,19 @@
   <button class="btn btn-outline-secondary" id="operations-refresh"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
 </section>
 
+{% if session.get('user_role') not in ('analyst', 'admin') %}
+<div class="alert alert-info" role="status">Read-only access: operational health, audit, node details, and response actions require analyst or admin access. You can still view the review queue and enforcement lists.</div>
+{% endif %}
+
 <div id="operations-message" class="mb-3" role="status"></div>
 
-<div class="row g-3 mb-3">
+<div class="row g-3 mb-3" data-analyst-only>
   <div class="col-md-3"><div class="card card-dark ops-stat"><span>CONTROL PLANE</span><strong id="ops-health">—</strong><small id="ops-db">Checking…</small></div></div>
   <div class="col-md-3"><div class="card card-dark ops-stat"><span>OPEN ALERTS</span><strong id="ops-alerts">—</strong><small>requiring attention</small></div></div>
   <div class="col-md-3"><div class="card card-dark ops-stat"><span>LIST VERSION</span><strong id="ops-list-version">—</strong><small>enforcement snapshot</small></div></div>
   <div class="col-md-3"><div class="card card-dark ops-stat"><span>MODEL MODE</span><strong id="ops-model-mode">—</strong><small>ML never blocks alone</small></div></div>
 </div>
-<div class="card card-dark mb-3">
+<div class="card card-dark mb-3" data-analyst-only>
   <div class="card-body ops-config-grid">
     <div><span>NODE</span><strong id="ops-node">—</strong></div>
     <div><span>DEPLOYMENT</span><strong id="ops-mode">—</strong></div>
@@ -30,7 +34,7 @@
   </div>
 </div>
 
-<div class="row g-3 mb-3">
+<div class="row g-3 mb-3" data-analyst-only>
   <div class="col-xl-4">
     <div class="card card-dark h-100">
       <div class="card-header"><h2 class="card-title mb-0">Model health</h2></div>
@@ -57,7 +61,7 @@
   </div>
 </div>
 
-<div class="card card-dark mb-3">
+<div class="card card-dark mb-3" data-analyst-only>
   <div class="card-header"><h2 class="card-title mb-0">Recent audit history</h2></div>
   <div class="table-responsive"><table class="table table-dark table-sm align-middle mb-0">
     <thead><tr><th>Action</th><th>Actor</th><th>Resource</th><th>Time</th></tr></thead>
@@ -78,7 +82,7 @@
       </table></div>
     </div>
 
-    <div class="card card-dark">
+    <div class="card card-dark" data-analyst-only>
       <div class="card-header"><h2 class="card-title mb-0">Analyze a flow</h2></div>
       <div class="card-body">
         <p class="text-muted small">Metadata only. Use this to test packet scoring; no payload is accepted.</p>
@@ -99,7 +103,7 @@
   </div>
 
   <div class="col-xl-5">
-    <div class="card card-dark mb-3">
+    <div class="card card-dark mb-3" data-analyst-only>
       <div class="card-header"><h2 class="card-title mb-0">Add enforcement entry</h2></div>
       <div class="card-body">
         <form id="entry-form" class="row g-2">

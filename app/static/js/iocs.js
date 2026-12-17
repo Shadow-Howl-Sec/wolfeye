@@ -1,9 +1,11 @@
 const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
 }[char]));
+const canEnrichIocs = ["analyst", "admin"].includes(document.body.dataset.userRole);
 
 async function loadIocs() {
   const body = document.getElementById("iocs-table");
+  const colspan = canEnrichIocs ? 7 : 6;
   try {
     const response = await fetch("/api/iocs?per_page=100");
     if (!response.ok) throw new Error(`IOC request failed (${response.status})`);
@@ -16,12 +18,12 @@ async function loadIocs() {
           <td>${i.risk_score == null ? "—" : Number(i.risk_score).toFixed(2)}</td>
           <td><span class="badge bg-secondary">${escapeHtml(i.status)}</span></td>
           <td>${escapeHtml(new Date(i.first_seen).toLocaleString())}</td>
-          <td><button class="btn btn-sm btn-outline-info" type="button" data-enrich-id="${i.id}">Live lookup</button></td>
+          ${canEnrichIocs ? `<td><button class="btn btn-sm btn-outline-info" type="button" data-enrich-id="${i.id}">Live lookup</button></td>` : ""}
         </tr>`).join("")
-      : '<tr><td colspan="7" class="text-center text-muted py-5">No indicators found.</td></tr>';
+      : `<tr><td colspan="${colspan}" class="text-center text-muted py-5">No indicators found.</td></tr>`;
     applyIocSearch();
   } catch (error) {
-    body.innerHTML = '<tr><td colspan="7" class="text-center text-danger py-5">Unable to load indicators.</td></tr>';
+    body.innerHTML = `<tr><td colspan="${colspan}" class="text-center text-danger py-5">Unable to load indicators.</td></tr>`;
     console.error(error);
   }
 }

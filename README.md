@@ -5,12 +5,14 @@ application traffic and network-flow metadata. It combines indicator
 ingestion, enrichment, analysis, analyst review, and deterministic enforcement.
 
 **Safety model:** model predictions are evidence and cannot block traffic.
-Threat-intelligence IOC scores at or above `AUTO_BLOCK_MIN_SCORE` (default
-`0.75`) create an audited block for supported IP, domain, and URL indicators
-(one-hour default TTL). Lower alert-eligible scores go to analyst review with
-enrichment details. The risk score is a heuristic, not a calibrated
-probability. Allowlist entries take precedence; non-public IPs and indicators
-unsupported by the HTTP gateway are not auto-blocked.
+Eligible, fresh threat-intelligence evidence scoring at or above
+`AUTO_BLOCK_MIN_SCORE` (default `0.75`) can create an audited block for
+supported IP, domain, and URL indicators (one-hour default TTL). A high score
+without eligible intel, such as a public packet-analysis IP, goes to analyst
+review instead. Lower alert-eligible scores also go to review with enrichment
+details. The risk score is a heuristic, not a calibrated probability.
+Allowlist entries take precedence; non-public IPs and indicators unsupported
+by the HTTP gateway are not auto-blocked.
 
 ## What it provides
 
@@ -245,7 +247,7 @@ all supported settings. Common options:
 | `UPSTREAM_URLS` | Comma-separated HTTP(S) upstream base URLs used round-robin in gateway mode | `http://127.0.0.1:5000` |
 | `UPSTREAM_TIMEOUT_SECONDS` | Timeout for each gateway upstream request | `30` |
 | `BLOCKING_ENABLED` | Permit configured deterministic blocks | `true` |
-| `AUTO_BLOCK_MIN_SCORE` | IOC risk score at or above which supported threat indicators are auto-blocked | `0.75` |
+| `AUTO_BLOCK_MIN_SCORE` | Fresh threat-intelligence score threshold for auto-blocking; eligible evidence is required in addition to meeting this threshold | `0.75` |
 | `AUTO_BLOCK_TTL_SECONDS` | Expiration time for an automated threat-intel block | `3600` |
 | `DRY_RUN` | Record would-block decisions without rejecting traffic | `false` |
 | `RATE_LIMIT_REQUESTS` | Request threshold per source and time window | `100` |
@@ -298,7 +300,7 @@ database at startup and polls for new database-backed snapshots.
 | Active blocklist match | Block, unless dry-run or blocking is disabled |
 | Rate-limit violation | Apply the configured deterministic response |
 | Allowlist match | Exempt the matching indicator from enforcement |
-| IOC risk score at or above `AUTO_BLOCK_MIN_SCORE` | Auto-block supported IP, domain, or URL indicators for the configured TTL; otherwise send for review |
+| Fresh threat-intelligence score at or above `AUTO_BLOCK_MIN_SCORE` | Auto-block eligible supported IP, domain, or URL indicators for the configured TTL; indicators without eligible evidence, including packet-analysis-only IPs, go to analyst review |
 | Alert-eligible IOC score below the auto-block threshold | Record enrichment evidence and send it for analyst review |
 | Advisory model result | Record evidence and send it for analyst review |
 | Shadow model result | Log the result; do not block |
@@ -318,7 +320,7 @@ enforcement in a production path.
 | Rate limit exceeded | Block, or `dry_run_blocked` in dry-run mode | Reject unless dry-run or blocking is disabled | Rate counters update locally |
 | Protected network | Exclude from blocklist and rate enforcement | Pass | No automated block |
 | `BLOCKING_ENABLED=false` | Allow deterministic block and rate signals | Pass | No block; threat and advisory signals still follow review behavior |
-| IOC risk score at or above auto-block threshold | Block, unless allowlisted, blocking is disabled, or indicator is unsupported | Reject matching gateway requests unless dry-run | Audited, expiring policy block |
+| Fresh threat-intelligence score at or above auto-block threshold | Auto-block only eligible supported indicators; alert-eligible indicators without eligible intel (including packet-analysis-only public IPs) go to review | Reject only when an active block match is enforced; auto-block exceptions and review-only outcomes pass | Audited, expiring policy block only for eligible threat-intelligence indicators |
 | Alert-eligible IOC score below auto-block threshold | Review | Pass | Evidence and enrichment details appear in analyst review |
 | Shadow model result | Allowed/logged | Pass | No review and no block |
 | Advisory model result | Review | Pass | Evidence and analyst review only |
